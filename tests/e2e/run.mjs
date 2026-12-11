@@ -227,6 +227,26 @@ try {
     await waitFor("count('perfect') === 1 && state() === 'waiting'");
   });
 
+  await verify('マウス操作の直後も Space と PC キーで演奏できる', async () => {
+    const clickOn = async selector => {
+      const point = await run(`(() => {const r = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect(); return {x:r.left + r.width / 2,y:r.top + r.height / 2};})()`);
+      for (const type of ['mousePressed', 'mouseReleased']) {
+        await cdp('Input.dispatchMouseEvent', { type, ...point, button: 'left', clickCount: 1 });
+      }
+    };
+    for (const target of ['#speed', '.hands label:nth-of-type(2)', '#octave-up', '#octave-down', '.hands label:nth-of-type(1)']) {
+      await run("click('stop')");
+      await clickOn(target);
+      await waitFor('document.activeElement === document.body');
+      await keyboard(' ', 'Space');
+      await waitFor("state() !== 'stopped'");
+      await keyboard(' ', 'Space', 'keyUp');
+    }
+    await run("byId('charts').focus(); set('charts', 'ii-v-i', 'change')");
+    assert.equal(await run('document.activeElement === document.body'), true);
+    await run("set('speed', 100)");
+  });
+
   await verify('譜面のドロップとタイトルの安全な表示', async () => {
     const token = randomUUID();
     const title = '<img src=x> ' + token;

@@ -372,6 +372,12 @@ window.addEventListener('keydown', event => {
   audio.resume();
   input.down('pc:' + event.code, pitch, 88, event.timeStamp);
 });
+// A control left focused after a pointer action would swallow Space and the note keys.
+window.addEventListener('pointerup', () => setTimeout(() => {
+  const focused = document.activeElement;
+  if (!editable(focused) && focused?.closest('button, a, input, summary')) focused.blur();
+}));
+for (const select of document.querySelectorAll('select')) select.addEventListener('change', () => select.blur());
 window.addEventListener('keyup', event => input.up('pc:' + event.code, event.timeStamp));
 
 ui['video-panel'].addEventListener('toggle', () => {
