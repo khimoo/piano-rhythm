@@ -1,6 +1,6 @@
 const PC_KEYS = new Map(Array.from('zsxdcvgbhnjm,l.;/').map((key, i) => [key, i]));
 for (const [i, key] of Array.from('q2w3er5t6y7ui9o0p').entries()) PC_KEYS.set(key, i + 12);
-export const OCTAVE_RANGE = [-3, 2];
+export const OCTAVE_RANGE = [-3, 3];
 
 export function pcPitch(key, octave) {
   const pitch = 48 + PC_KEYS.get(key.toLowerCase()) + 12 * octave;

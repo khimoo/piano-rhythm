@@ -98,20 +98,28 @@ export class PianoAudio {
       this.beats = chart.bars.flatMap(bar => bar.beats.map((time, index) => ({ time, first: index === 0 })));
       this.scheduleKey = null;
     }
+    const waiting = state === 'waiting';
     if (key !== this.scheduleKey) {
-      const waited = this.previousState === 'waiting' && this.previousEpoch === epoch && this.scheduleKey !== null;
-      for (const voice of this.voices) if (voice.sequenced) this.stop(voice, .025);
-      this.scheduledThrough = transport.anchor.song + (waited ? 1e-6 : -.004);
+      const sameEpoch = this.previousEpoch === epoch && this.scheduleKey !== null;
+      const waited = this.previousState === 'waiting' && sameEpoch;
+      const gateWasScheduled = waiting && sameEpoch && this.previousState === 'playing' &&
+        this.scheduledThrough > position;
+      for (const voice of this.voices) {
+        if (!voice.sequenced) continue;
+        if (gateWasScheduled && voice.when <= this.context.currentTime + .018) continue;
+        this.stop(voice, .025);
+      }
+      this.scheduledThrough = transport.anchor.song + (waited || gateWasScheduled ? 1e-6 : -.004);
       this.scheduleKey = key;
       this.previousState = state;
       this.previousEpoch = epoch;
     }
-    if (!this.context || state !== 'playing' || this.context.state !== 'running') return;
+    if (!this.context || !['playing', 'waiting'].includes(state) || this.context.state !== 'running') return;
     const from = Math.max(this.scheduledThrough, position - ATTACK_GRACE * transport.rate);
-    const horizon = position + LOOKAHEAD * transport.rate;
+    const horizon = waiting ? position : position + LOOKAHEAD * transport.rate;
     const limit = Math.min(horizon, game.nextGroup()?.start ?? Infinity,
       (game.loop?.end ?? chart.duration) - 1e-6);
-    if (limit <= from) return;
+    if (limit < from) return;
     this.scheduledThrough = limit + 1e-7;
     const at = this.context.currentTime;
     const when = time => at + Math.max(.002, (time - position) / transport.rate);

@@ -1,0 +1,158 @@
+from base64 import b64decode
+from contextlib import contextmanager
+from hashlib import sha256
+from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from threading import Thread
+import time
+from urllib.parse import urlencode
+from uuid import uuid4
+
+from tests.fixtures import BASIC_TRACK, BASIC_XML, mxl, smf
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def request(port, path, method="GET", body=None):
+    connection = HTTPConnection("127.0.0.1", port, timeout=2)
+    try:
+        connection.request(method, path, body=body)
+        response = connection.getresponse()
+        return response.status, response.read()
+    finally:
+        connection.close()
+
+
+def free_port():
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+def command(port):
+    return ["./piano-rhythm", "--no-browser", "--port", str(port)]
+
+
+@contextmanager
+def launch(port):
+    process = subprocess.Popen(command(port), cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        for _ in range(100):
+            if process.poll() is not None:
+                raise RuntimeError(process.communicate()[1].decode())
+            try:
+                if request(port, "/api/health")[0] == 200:
+                    break
+            except ConnectionError:
+                pass
+            time.sleep(.02)
+        else:
+            raise RuntimeError("ランチャーが起動しませんでした。")
+        yield process
+    finally:
+        if process.poll() is None:
+            process.terminate()
+        process.communicate(timeout=5)
+
+
+class ForeignServer(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b'{"app":"foreign"}')
+
+
+def test_browser_order(port):
+    names = ["brave", "google-chrome-stable", "google-chrome", "xdg-open"]
+    url = f"http://127.0.0.1:{port}"
+    with TemporaryDirectory() as sandbox:
+        binaries = Path(sandbox)
+        (binaries / "python3").symlink_to(sys.executable)
+        picked = binaries / "picked.json"
+        env = dict(os.environ, PATH=sandbox, PIANO_RHYTHM_TEST_BROWSER=str(picked))
+        for name in names:
+            executable = binaries / name
+            executable.write_text(
+                f"#!{sys.executable}\n"
+                "import json, os, sys\n"
+                "with open(os.environ['PIANO_RHYTHM_TEST_BROWSER'], 'w') as log:\n"
+                "    json.dump(sys.argv, log)\n"
+            )
+            executable.chmod(0o700)
+        for name in names:
+            result = subprocess.run(["./piano-rhythm", "--port", str(port)], cwd=ROOT,
+                                    env=env, capture_output=True, timeout=5)
+            assert result.returncode == 0, result
+            for _ in range(100):
+                if picked.exists() and picked.stat().st_size:
+                    break
+                time.sleep(.01)
+            argv = json.loads(picked.read_bytes())
+            assert Path(argv[0]).name == name
+            assert argv[1:] == ([url] if name == "xdg-open" else ["--app=" + url])
+            picked.unlink()
+            (binaries / name).unlink()
+    print("Brave → Chrome Stable → Chrome → xdg-open の順に起動")
+
+
+def main():
+    port = free_port()
+    nonce = uuid4().hex
+    xml = BASIC_XML.replace(b"</score-partwise>", f"<!--{nonce}--></score-partwise>".encode())
+    cases = [("sample.musicxml", xml), ("sample.mxl", mxl(xml)),
+             ("sample.mid", smf(b"\x00\xff\x01\x20" + nonce.encode() + BASIC_TRACK))]
+    created = []
+    try:
+        with launch(port) as first:
+            assert request(port, "/")[0] == 200
+            assert request(port, "/api/charts")[0] == 200
+            print("GET / と GET /api/charts が 200")
+            for name, body in cases:
+                file = ROOT / "library" / ("import-" + sha256(body).hexdigest() + ".json")
+                assert not file.exists()
+                created.append(file)
+                status, payload = request(port, "/api/convert?" + urlencode({"name": name}), "POST", body)
+                assert status == 200, payload
+                result = json.loads(payload)
+                assert result["chart"]["notes"]
+                assert b64decode(result["midiBase64"]).count(b"MTrk") == 2
+                print("POST /api/convert " + name + " が 200")
+            second = subprocess.run(command(port), cwd=ROOT, capture_output=True, timeout=5)
+            assert second.returncode == 0 and not second.stdout, second
+            assert first.poll() is None and request(port, "/api/health")[0] == 200
+            print("起動済みポートでの再起動は終了コード 0")
+            test_browser_order(port)
+        try:
+            request(port, "/api/health")
+        except ConnectionError:
+            print("最初に起動したサーバーは停止")
+        else:
+            raise AssertionError("停止後のポートが応答しました。")
+    finally:
+        for file in created:
+            file.unlink(missing_ok=True)
+    with HTTPServer(("127.0.0.1", 0), ForeignServer) as foreign:
+        thread = Thread(target=foreign.serve_forever)
+        thread.start()
+        try:
+            result = subprocess.run(command(foreign.server_port), cwd=ROOT, capture_output=True, timeout=5)
+            assert result.returncode == 1 and "起動できません".encode() in result.stderr
+            print("他の HTTP サーバーが使うポートでは起動を拒否")
+        finally:
+            foreign.shutdown()
+            thread.join()
+
+
+if __name__ == "__main__":
+    main()

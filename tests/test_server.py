@@ -12,7 +12,7 @@ from urllib.parse import urlencode
 
 from converter import MAX_UPLOAD
 from server import HOST, listen
-from tests.fixtures import BASIC_MIDI, BASIC_XML, mxl
+from tests.fixtures import BASIC_MIDI, BASIC_TRACK, BASIC_XML, mxl, smf
 
 
 class ServerTests(unittest.TestCase):
@@ -77,7 +77,7 @@ class ServerTests(unittest.TestCase):
             self.assertEqual(json.loads(chart[2]), entry["chart"])
             self.assertEqual(midi[2], b64decode(entry["midiBase64"]))
         with ThreadPoolExecutor(4) as workers:
-            futures = [workers.submit(self.upload, f"conflict-{i}.mid", BASIC_MIDI + b"ignored")
+            futures = [workers.submit(self.upload, f"conflict-{i}.mid", smf(b"\x00\xff\x01\x01x" + BASIC_TRACK))
                        for i in range(4)]
             results = [(status, body) for status, _, body in (future.result() for future in futures)]
         self.assertEqual(len(set(results)), 1)

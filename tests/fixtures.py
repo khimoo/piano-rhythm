@@ -34,4 +34,5 @@ def smf(*tracks, division=480, format_type=None):
 
 EOT = bytes.fromhex("00 ff 2f 00")
 BASIC_XML = xml("<attributes><divisions>4</divisions></attributes>" + note("C") + note("G", 3))
-BASIC_MIDI = smf(bytes.fromhex("00 90 3c 50 83 60 80 3c 00") + EOT)
+BASIC_TRACK = bytes.fromhex("00 90 3c 50 83 60 80 3c 00") + EOT
+BASIC_MIDI = smf(BASIC_TRACK)
