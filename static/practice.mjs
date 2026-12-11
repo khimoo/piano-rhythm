@@ -34,6 +34,7 @@ export class Practice {
   stop(atMs) {
     this.transport.move('stopped', atMs);
     this.seek(this.loop?.start ?? -PREROLL, atMs);
+    if (!this.loop) this.judge.resetFrom(-Infinity);
   }
 
   play(atMs) {
@@ -90,10 +91,12 @@ export class Practice {
     if (!this.waitEnabled) return null;
     while (this.groupCursor < this.groups.length) {
       const group = this.groups[this.groupCursor];
-      if (group.entries.some(entry => this.judge.pending(entry))) {
-        const first = group.entries.find(entry => entry.note.start >= this.judge.floor - EPSILON &&
+      const entries = this.loop ? group.entries.filter(entry => entry.note.start < this.loop.end - EPSILON)
+        : group.entries;
+      if (entries.some(entry => this.judge.pending(entry))) {
+        const first = entries.find(entry => entry.note.start >= this.judge.floor - EPSILON &&
           this.judge.isJudgedHand(entry.note));
-        return { start: first.note.start, entries: group.entries };
+        return { start: first.note.start, entries };
       }
       this.groupCursor++;
     }
