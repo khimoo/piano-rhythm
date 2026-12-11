@@ -26,7 +26,6 @@ MAX_UPLOAD = 12 * 1024 * 1024
 MAX_XML = 32 * 1024 * 1024
 MAX_BARS = 20000
 MAX_NOTES = 200000
-MAX_REPEAT = 16
 DEFAULT_TEMPO = 500000
 MIDI_PPQ = 15360
 MIDI_TAG = b"piano-rhythm:v1:"
@@ -161,22 +160,36 @@ def xml_root(raw):
 
 def mxl_root(raw):
     with zipfile.ZipFile(BytesIO(raw)) as archive:
-        if sum(item.file_size for item in archive.infolist()) > MAX_XML:
+        entries = archive.infolist()
+        if sum(item.file_size for item in entries) > MAX_XML:
             raise ConversionError("展開後の MXL が大きすぎます。")
-        names = archive.namelist()
-        if "META-INF/container.xml" in names:
-            container = xml_root(archive.read("META-INF/container.xml"))
-            for entry in container.findall(".//rootfile"):
-                name = entry.get("full-path")
-                if name in names:
-                    root = xml_root(archive.read(name))
-                    if root.tag in ("score-partwise", "score-timewise"):
-                        return root
-        for name in names:
-            if not name.startswith("META-INF/") and name.lower().endswith((".xml", ".musicxml")):
-                root = xml_root(archive.read(name))
-                if root.tag in ("score-partwise", "score-timewise"):
-                    return root
+        files = {item.filename: item for item in entries if not item.is_dir()}
+
+        def read_root(name):
+            entry = files[name]
+            if entry.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+                raise ConversionError("MXL の圧縮形式に対応していません。")
+            with archive.open(entry) as stream:
+                return xml_root(stream.read(entry.file_size + 1))
+
+        candidates = []
+        if "META-INF/container.xml" in files:
+            try:
+                container = read_root("META-INF/container.xml")
+                for entry in container.findall(".//rootfile"):
+                    if entry.get("full-path") in files:
+                        candidates.append(entry.get("full-path"))
+            except ET.ParseError:
+                pass
+        candidates.extend(name for name in files if not name.startswith("META-INF/") and
+                          name.lower().endswith((".xml", ".musicxml")))
+        for name in dict.fromkeys(candidates):
+            try:
+                root = read_root(name)
+            except ET.ParseError:
+                continue
+            if root.tag in ("score-partwise", "score-timewise"):
+                return root
     raise ConversionError("MXL に譜面ファイルが見つかりません。")
 
 
@@ -199,7 +212,10 @@ def meter_from_xml(node, current):
 def microseconds(bpm):
     if not math.isfinite(bpm) or bpm <= 0:
         raise ConversionError("テンポは正の数で指定してください。")
-    return max(1, round(60000000 / bpm))
+    value = round(60000000 / bpm)
+    if not 1 <= value <= 0xFFFFFF:
+        raise ConversionError("MIDI で表現できるテンポの範囲を超えています。")
+    return value
 
 
 def direction_tempo(node):
@@ -257,7 +273,6 @@ class Measure:
     number: str
     implicit: bool
     meter: Meter
-    incoming_tempo: int
     length: Fraction = Fraction(0)
     notes: list = field(default_factory=list)
     tempos: dict = field(default_factory=dict)
@@ -268,14 +283,13 @@ class Measure:
 def read_part(part, warnings):
     divisions = Fraction(1)
     meter = Meter()
-    tempo = DEFAULT_TEMPO
     transpositions = {0: 0}
     measures = []
     multi_staff = False
     for node in part.findall("measure"):
         if len(measures) >= MAX_BARS:
             raise ConversionError("小節が多すぎます。譜面を分割してください。")
-        measure = Measure(node.get("number", ""), node.get("implicit") == "yes", meter, tempo)
+        measure = Measure(node.get("number", ""), node.get("implicit") == "yes", meter)
         measures.append(measure)
         cursor = onset = Fraction(0)
         for event in node:
@@ -349,8 +363,6 @@ def read_part(part, warnings):
             ties = {item.get("type") for item in event.findall("tie") + event.findall("notations/tied")}
             measure.notes.append(XmlNote(Note(key, onset, length, velocity),
                                         event.findtext("voice", "1"), staff, ties))
-        if measure.tempos:
-            tempo = measure.tempos[max(measure.tempos)]
     return measures, multi_staff
 
 
@@ -374,7 +386,7 @@ def repeat_order(measure_rows):
                 if repeat.get("direction") == "forward":
                     starts.add(i + (line.get("location") == "right"))
                 if repeat.get("direction") == "backward":
-                    ends[i] = min(MAX_REPEAT, max(1, int(repeat.get("times", "2"))))
+                    ends[i] = max(1, int(repeat.get("times", "2")))
             if ending is not None and ending.get("type") == "start":
                 active = ending_numbers(ending.get("number", ""))
         endings[i] = active
@@ -430,6 +442,18 @@ def parse_xml(root):
         right, left = sorted(single_parts, key=mean, reverse=True)
         part_hands = {right: "R", left: "L"}
 
+    incoming_tempos = []
+    row_tempos = []
+    tempo = DEFAULT_TEMPO
+    for row in rows:
+        changes = {}
+        for measure in reversed(row):
+            changes.update(measure.tempos)
+        incoming_tempos.append(tempo)
+        row_tempos.append(changes)
+        if changes:
+            tempo = changes[max(changes)]
+
     order = repeat_order(rows)
     expanded = order != list(range(len(rows)))
     positions = Fraction(0)
@@ -438,10 +462,9 @@ def parse_xml(root):
     fallback_number = 1
     for i in order:
         first = rows[i][0]
-        if i != previous + 1:
+        if i < previous:
             ties.clear()
-            if i < previous:
-                score.tempos[positions] = first.incoming_tempo
+            score.tempos[positions] = incoming_tempos[i]
         previous = i
         actual = max(measure.length for measure in rows[i])
         nominal = first.meter.length
@@ -455,8 +478,8 @@ def parse_xml(root):
             number = 0
         fallback_number = number + 1
         score.bars.append(Bar(number, positions, positions + length, first.meter))
+        score.tempos.update({positions + pos: bpm for pos, bpm in row_tempos[i].items()})
         for measure in reversed(rows[i]):
-            score.tempos.update({positions + pos: bpm for pos, bpm in measure.tempos.items()})
             score.chords.update({positions + pos: symbol for pos, symbol in measure.chords.items()})
         for part_index, (part, multi_staff) in enumerate(parts):
             if i >= len(part):
@@ -697,15 +720,20 @@ def pack_track(events, end):
 
 def write_midi(chart):
     seconds = [event["time"] for event in chart["tempos"]]
-    tempos = [min(0xFFFFFF, microseconds(event["bpm"])) for event in chart["tempos"]]
+    tempos = [microseconds(event["bpm"]) for event in chart["tempos"]]
     positions = [0]
+    rendered_seconds = [0.0]
     for i in range(1, len(seconds)):
-        span = (seconds[i] - seconds[i - 1]) * MIDI_PPQ * 1e6 / tempos[i - 1]
-        positions.append(positions[-1] + max(1, round(span)))
+        seconds_per_tick = tempos[i - 1] / (MIDI_PPQ * 1e6)
+        span = max(1, round((seconds[i] - rendered_seconds[-1]) / seconds_per_tick))
+        positions.append(positions[-1] + span)
+        rendered_seconds.append(rendered_seconds[-1] + span * seconds_per_tick)
 
     def tick(time):
         i = bisect_right(seconds, time) - 1
-        return positions[i] + round((time - seconds[i]) * MIDI_PPQ * 1e6 / tempos[i])
+        delta = round((time - rendered_seconds[i]) * MIDI_PPQ * 1e6 / tempos[i])
+        position = positions[i] + max(0, delta)
+        return min(position, positions[i + 1]) if i + 1 < len(positions) else position
 
     tracks = {
         "R": [(0, 0, meta(3, b"Right Hand"))],

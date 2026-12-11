@@ -78,6 +78,17 @@ class XmlConversionTests(unittest.TestCase):
                 chart, _ = convert("score.mxl", mxl(BASIC_XML, use_container))
                 self.assertEqual([n["hand"] for n in chart["notes"]], ["R", "L"])
 
+    def test_mxl_finds_a_score_when_the_rootfile_reference_is_broken(self):
+        archive = BytesIO()
+        with ZipFile(archive, "w") as zipped:
+            zipped.writestr("META-INF/container.xml", '<container><rootfiles>'
+                             '<rootfile full-path="missing.xml"/><rootfile full-path="page.pdf"/>'
+                             '</rootfiles></container>')
+            zipped.writestr("page.pdf", b"%PDF-1.4")
+            zipped.writestr("score.musicxml", BASIC_XML)
+        chart, _ = convert("fallback.mxl", archive.getvalue())
+        self.assertEqual([n["pitch"] for n in chart["notes"]], [60, 55])
+
     def test_mxl_expansion_limit_and_xml_entity_and_timewise_rejected(self):
         archive = BytesIO()
         with ZipFile(archive, "w", compression=8) as zipped:
@@ -140,6 +151,22 @@ class MidiConversionTests(unittest.TestCase):
                 self.assertAlmostEqual(original[field], new[field], delta=.002)
         for original, new in zip(source["bars"][0]["beats"], decoded["bars"][0]["beats"]):
             self.assertAlmostEqual(original, new, delta=.002)
+
+    def test_midi_timing_round_trip_does_not_accumulate_tempo_quantization(self):
+        measure = (
+            '<attributes><divisions>7</divisions><time><beats>1</beats><beat-type>4</beat-type></time></attributes>'
+            '<direction><sound tempo="87.3"/></direction>' + note("C", duration=1)
+            + '<direction><sound tempo="132.7"/></direction>' + note("C", duration=6)
+        )
+        source, midi = convert("changes.xml", xml(*([measure] * 400)))
+        rebuilt, _ = convert("changes.mid", midi)
+        self.assertEqual(len(source["tempos"]), len(rebuilt["tempos"]))
+        for original, new in zip(source["tempos"], rebuilt["tempos"]):
+            self.assertEqual(original["bpm"], new["bpm"])
+            self.assertAlmostEqual(original["time"], new["time"], delta=.002)
+        for original, new in zip(source["bars"], rebuilt["bars"]):
+            self.assertAlmostEqual(original["start"], new["start"], delta=.002)
+            self.assertAlmostEqual(original["end"], new["end"], delta=.002)
 
     def test_truncated_smpte_and_invalid_running_status_fail_cleanly(self):
         for clip in [BASIC_MIDI[:5], BASIC_MIDI[:-1]]:
