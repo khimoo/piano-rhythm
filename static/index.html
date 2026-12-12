@@ -10,155 +10,62 @@
   <title>Piano Rhythm</title>
 </head>
 <body>
-  <main id="studio">
-    <header class="masthead">
-      <div class="brand">
-        <img src="/static/piano.svg" width="39" height="39" alt="">
-        <h1>Piano Rhythm</h1>
-      </div>
-      <div class="midi">
-        <span id="midi-status">PC キー・画面の鍵盤で演奏できます</span>
-        <select id="midi-device" aria-label="MIDI 機器" hidden></select>
-        <button id="midi-connect" class="compact" type="button">MIDI 接続</button>
-      </div>
-    </header>
+  <header class="bar" aria-label="操作">
+    <select id="charts" aria-label="曲"><option>読み込み中…</option></select>
+    <button id="import-button" class="drop-zone" type="button" title="MuseScore の譜面（.mscz / .mxl / .musicxml）を開く。画面にドロップしても読み込めます">＋ 開く</button>
+    <input id="file-input" type="file" accept=".mscz,.mxl,.musicxml" hidden>
+    <p id="library-status" role="status"></p>
+    <button id="restart" class="restart" type="button" title="最初から（Shift+R）" aria-label="最初から">⏮</button>
+    <button id="play" class="play" type="button" title="Space"><span id="play-icon" aria-hidden="true">▶</span> <span id="play-label">再生</span></button>
+    <label class="speed" title="再生速度">
+      <input id="speed" type="range" min="25" max="125" step="1" value="100" aria-label="再生速度">
+      <output id="speed-value" for="speed">1.00x</output>
+    </label>
+    <div class="hands" role="radiogroup" aria-label="手">
+      <label><input type="radio" name="hand" value="both" checked><span>両手</span></label>
+      <label><input type="radio" name="hand" value="R"><span>右</span></label>
+      <label><input type="radio" name="hand" value="L"><span>左</span></label>
+    </div>
+    <label class="toggle" title="正しい音を弾くまで進行を待つ"><input id="wait-mode" type="checkbox"> Wait</label>
+    <label class="toggle" title="小節の正誤率がしきい値未満なら、その小節を自動で繰り返す"><input id="retry-mistake-bar" type="checkbox"> 繰り返し</label>
+    <label class="toggle" title="最終小節から1小節ずつ前に広げながら通し練習します（正誤率しきい値以上で拡大）"><input id="backward-chain" type="checkbox"> <span id="backward-label">後ろから</span></label>
+    <select id="pass-rate" class="pass-rate" aria-label="正誤率しきい値" title="繰り返し・後ろから練習でクリア扱いとする正誤率">
+      <option value="100">≧100%</option>
+      <option value="90">≧90%</option>
+      <option value="80" selected>≧80%</option>
+      <option value="70">≧70%</option>
+      <option value="60">≧60%</option>
+      <option value="50">≧50%</option>
+    </select>
+    <span class="spacer"></span>
+    <span id="midi-status" class="midi-status"></span>
+    <select id="midi-device" aria-label="MIDI 機器" hidden></select>
+    <button id="midi-connect" type="button">MIDI 接続</button>
+    <button id="settings-button" type="button" popovertarget="settings" aria-label="設定">⚙ 設定</button>
+  </header>
 
-    <section class="library panel" aria-label="譜面ライブラリー">
-      <div class="library-pick">
-        <label for="charts">譜面</label>
-        <select id="charts"><option>読み込み中…</option></select>
-      </div>
-      <p id="library-status" role="status"></p>
-      <div class="library-actions">
-        <a id="download" class="button compact" hidden>↓ MIDI</a>
-        <button id="import-button" class="compact drop-zone" type="button">
-          <span aria-hidden="true">＋</span> ファイルを開く <span class="drop-hint"> / ドロップ</span>
-        </button>
-        <input id="file-input" type="file" accept=".musicxml,.xml,.mxl,.mid,.midi" hidden>
-      </div>
-    </section>
+  <div id="settings" class="settings" popover aria-label="設定">
+    <p class="settings-heading">音</p>
+    <label class="check" title="流れてくるノーツのお手本音を鳴らす"><input id="guide-sound" type="checkbox" checked> ノーツ音（お手本）</label>
+    <label class="check" title="自分が弾いた鍵盤の音を鳴らす"><input id="synth" type="checkbox" checked> 自分の音</label>
+    <label class="check" title="片手練習のとき、反対の手のパートを自動で鳴らす"><input id="accompany" type="checkbox" checked disabled> 伴奏</label>
+    <label class="check"><input id="metronome" type="checkbox"> メトロノーム</label>
+    <p class="settings-heading">区間・判定</p>
+    <div class="loop">
+      <label class="check"><input id="loop-enabled" type="checkbox"> A–B 小節ループ</label>
+      <select id="loop-start" aria-label="A 開始小節"></select>
+      <span aria-hidden="true">–</span>
+      <select id="loop-end" aria-label="B 終了小節"></select>
+    </div>
+    <div class="judge-offset" title="＋で早めに押した扱い、−で遅めに押した扱いとして判定を補正します">
+      <label for="judge-offset">判定オフセット</label>
+      <input id="judge-offset" type="range" min="-100" max="100" step="5" value="0">
+      <output id="judge-offset-value" for="judge-offset">±0 ms</output>
+    </div>
+  </div>
 
-    <section class="workspace" aria-label="演奏画面">
-      <section class="stage panel" aria-label="ピアノロール">
-        <div class="stage-head">
-          <div class="track">
-            <div class="track-name">
-              <h2 id="track-title">読み込み中…</h2>
-              <span id="track-detail"></span>
-            </div>
-            <div class="track-info">
-              <span id="measure-readout">小節 — / 拍 —</span>
-              <span id="transport-state" data-state="stopped">停止中</span>
-            </div>
-          </div>
-          <div class="roll-labels">
-            <span class="hand-chip right">右手</span>
-            <span class="hand-chip left">左手</span>
-            <strong id="chord" hidden></strong>
-            <output id="feedback" aria-live="off" hidden></output>
-          </div>
-        </div>
-        <div class="roll">
-          <canvas id="roll" aria-label="落下ノーツとクリックで弾ける88鍵"></canvas>
-        </div>
-        <div class="keyboard-bar">
-          <span><kbd>Space</kbd> 再生・一時停止</span>
-          <span class="key-help">PC キーは鍵盤に表示</span>
-          <div class="octave">
-            <button id="octave-down" type="button" class="key-button" aria-label="オクターブを下げる" title="[">−</button>
-            <output id="octave-value">0 oct</output>
-            <button id="octave-up" type="button" class="key-button" aria-label="オクターブを上げる" title="]">＋</button>
-          </div>
-        </div>
-      </section>
-
-      <aside class="sidebar" aria-label="判定と練習設定">
-        <section class="score panel">
-          <div class="section-title"><h2>演奏結果</h2><span id="best-combo">最高 0</span></div>
-          <div class="metrics">
-            <div><span>正確さ</span><strong id="accuracy">—</strong></div>
-            <div><span>コンボ</span><strong id="combo">0</strong></div>
-          </div>
-          <div class="grade-list">
-            <div data-grade="PERFECT"><span>PERFECT</span><b id="perfect">0</b></div>
-            <div data-grade="GREAT"><span>GREAT</span><b id="great">0</b></div>
-            <div data-grade="GOOD"><span>GOOD</span><b id="good">0</b></div>
-            <div data-grade="MISS"><span>MISS</span><b id="miss">0</b></div>
-            <div data-grade="WRONG"><span>WRONG</span><b id="wrong">0</b></div>
-          </div>
-        </section>
-
-        <section class="practice panel">
-          <h2>練習設定</h2>
-          <fieldset class="hands">
-            <legend class="sr-only">練習する手</legend>
-            <label><input type="radio" name="hand" value="both" checked><span>両手</span></label>
-            <label><input type="radio" name="hand" value="R"><span>右手</span></label>
-            <label><input type="radio" name="hand" value="L"><span>左手</span></label>
-          </fieldset>
-          <div class="toggle-grid">
-            <label class="check"><input id="wait-mode" type="checkbox"> 待つモード</label>
-            <label class="check" id="accompany-label"><input id="accompany" type="checkbox" checked disabled> 片手伴奏</label>
-            <label class="check"><input id="synth" type="checkbox" checked> ピアノ音</label>
-            <label class="check"><input id="metronome" type="checkbox"> メトロノーム</label>
-          </div>
-        </section>
-
-        <section class="history panel">
-          <div class="section-title"><h2>ミスログ</h2><span id="log-count">0 件</span></div>
-          <p id="log-placeholder">ミスした音の位置がここに出ます。</p>
-          <ol id="log" aria-label="ミスした音"></ol>
-        </section>
-
-        <details id="video-panel" class="video panel">
-          <summary>YouTube 同期</summary>
-          <div class="video-content">
-            <form id="video-form">
-              <label for="video-url">動画の URL</label>
-              <div class="video-input">
-                <input id="video-url" type="text" placeholder="https://youtu.be/…" autocomplete="off">
-                <button class="compact" type="submit">設定</button>
-              </div>
-            </form>
-            <p id="video-status" role="status">動画を指定すると譜面と同期します。</p>
-            <div id="video-frame" hidden></div>
-            <div class="offset-head">
-              <label for="offset">オフセット（秒）</label>
-              <input id="offset" type="number" step=".01" value="0.00">
-            </div>
-            <div class="offset-buttons">
-              <button type="button" data-offset="-0.1">−100 ms</button>
-              <button type="button" data-offset="-0.01">−10 ms</button>
-              <button type="button" data-offset="0.01">＋10 ms</button>
-              <button type="button" data-offset="0.1">＋100 ms</button>
-            </div>
-            <p>曲の先頭に当たる動画の時刻を指定。例 2 秒なら +2.00。</p>
-          </div>
-        </details>
-      </aside>
-    </section>
-
-    <section class="transport panel" aria-label="再生コントロール">
-      <div class="transport-control">
-        <button id="play" class="play" type="button"><span id="play-icon" aria-hidden="true">▶</span> <span id="play-label">再生</span></button>
-        <button id="stop" class="stop" type="button" aria-label="停止" title="停止">■</button>
-      </div>
-      <div class="scrubber">
-        <div class="scrubber-time"><output id="position">0:00</output><span id="duration">0:00</span></div>
-        <input id="seek" type="range" min="0" max="1" step=".001" value="0" aria-label="再生位置">
-      </div>
-      <div class="speed">
-        <div><label for="speed">速度</label><output id="speed-value">100%</output></div>
-        <input id="speed" type="range" min="25" max="125" step="1" value="100">
-      </div>
-      <div class="loop">
-        <label class="check"><input id="loop-enabled" type="checkbox"> A–B ループ</label>
-        <select id="loop-start" aria-label="A 開始小節"></select>
-        <span aria-hidden="true">–</span>
-        <select id="loop-end" aria-label="B 終了小節"></select>
-      </div>
-    </section>
-    <footer><span>MusicXML / MXL / MIDI</span><span>PERFECT ±50 ms · GREAT ±100 ms · GOOD ±160 ms</span></footer>
+  <main class="stage">
+    <canvas id="roll" aria-label="落下ノーツと88鍵キーボード"></canvas>
   </main>
 </body>
 </html>

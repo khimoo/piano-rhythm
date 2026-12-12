@@ -3,10 +3,19 @@ import { lowerBound } from './timeline.mjs';
 const LOOKAHEAD = .105;
 const ATTACK_GRACE = .035;
 const VOICE_LIMIT = 40;
+const LIVE_ATTACK = .002;
+const SCHEDULED_ATTACK = .006;
+
+function softClip() {
+  const curve = new Float32Array(1025);
+  for (let i = 0; i < curve.length; i++) curve[i] = Math.tanh(i / 512 - 1);
+  return curve;
+}
 
 export class PianoAudio {
   constructor() {
-    this.enabled = true;
+    this.ownSound = true;
+    this.guide = true;
     this.metronome = false;
     this.accompany = true;
     this.voices = new Set();
@@ -15,8 +24,9 @@ export class PianoAudio {
 
   resume() {
     if (!this.context && window.AudioContext) {
-      this.context = new AudioContext();
-      this.output = this.context.createDynamicsCompressor();
+      this.context = new AudioContext({ latencyHint: 'interactive' });
+      // DynamicsCompressorNode delays its output by its lookahead; a WaveShaper limits peaks without delay.
+      this.output = new WaveShaperNode(this.context, { curve: softClip() });
       this.output.connect(this.context.destination);
     }
     this.context?.resume().catch(() => {});
@@ -32,7 +42,7 @@ export class PianoAudio {
     envelope.connect(this.output);
     const loudness = (velocity / 127) ** 1.25 * (beat === null ? .15 : .1);
     envelope.gain.setValueAtTime(.0001, when);
-    envelope.gain.exponentialRampToValueAtTime(loudness, when + .006);
+    envelope.gain.exponentialRampToValueAtTime(loudness, when + (sequenced ? SCHEDULED_ATTACK : LIVE_ATTACK));
     envelope.gain.exponentialRampToValueAtTime(loudness * .38, when + (beat === null ? .17 : .03));
     const hz = beat ?? 440 * 2 ** ((pitch - 69) / 12);
     const partials = beat === null ? [[1, .78, 0], [2, .18, .004], [3, .07, .009]] : [[1, 1, 0]];
@@ -73,7 +83,7 @@ export class PianoAudio {
   }
 
   press(event, source) {
-    if (!this.enabled) return;
+    if (!this.ownSound) return;
     const at = this.context?.currentTime;
     this.live.set(source, this.voice(event.pitch, event.velocity, at, null, false));
   }
@@ -92,7 +102,7 @@ export class PianoAudio {
     const epoch = game.epoch;
     const position = game.position(atMs);
     const state = transport.state;
-    const key = [epoch, state, transport.rate, this.accompany, this.metronome, this.enabled].join('/');
+    const key = [epoch, state, transport.rate, this.guide, this.accompany, this.metronome].join('/');
     if (this.game !== game) {
       this.game = game;
       this.beats = chart.bars.flatMap(bar => bar.beats.map((time, index) => ({ time, first: index === 0 })));
@@ -123,11 +133,11 @@ export class PianoAudio {
     this.scheduledThrough = limit + 1e-7;
     const at = this.context.currentTime;
     const when = time => at + Math.max(.002, (time - position) / transport.rate);
-    if (this.enabled && this.accompany && game.judge.hand !== 'both') {
+    if (this.guide || (this.accompany && game.judge.hand !== 'both')) {
       const notes = chart.notes;
       for (let i = lowerBound(notes, from, note => note.start); i < notes.length && notes[i].start <= limit; i++) {
         const note = notes[i];
-        if (!game.judge.isJudgedHand(note)) {
+        if (this.guide || !game.judge.isJudgedHand(note)) {
           this.voice(note.pitch, note.velocity * .75, when(note.start), note.duration / transport.rate, true);
         }
       }

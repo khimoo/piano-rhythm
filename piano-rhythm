@@ -3,6 +3,9 @@ import argparse
 import errno
 from http.client import HTTPConnection, HTTPException
 import json
+import os
+from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -27,24 +30,46 @@ def serves_game(port):
     return False
 
 
-def open_browser(url):
+DEFAULT_LATENCY = "128/48000"
+
+
+def parse_latency(value):
+    if value == "default" or re.fullmatch(r"[1-9][0-9]*/[1-9][0-9]*", value):
+        return value
+    raise argparse.ArgumentTypeError("フレーム数/サンプルレート（例: 256/48000）か default を指定してください。")
+
+
+def browser_profile():
+    state = os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state"
+    profile = Path(state) / "piano-rhythm" / "browser-profile"
+    profile.mkdir(parents=True, exist_ok=True)
+    return profile
+
+
+def open_browser(url, latency):
+    env = dict(os.environ)
+    if latency != "default":
+        env["PIPEWIRE_LATENCY"] = latency
     for binary in ("brave", "google-chrome-stable", "google-chrome", "xdg-open"):
         if executable := shutil.which(binary):
             try:
-                argument = url if binary == "xdg-open" else "--app=" + url
-                subprocess.Popen([executable, argument], stdin=subprocess.DEVNULL,
+                # A browser that is already running takes over the request and ignores our environment.
+                arguments = [url] if binary == "xdg-open" else [f"--user-data-dir={browser_profile()}", "--password-store=basic", "--app=" + url]
+                subprocess.Popen([executable, *arguments], env=env, stdin=subprocess.DEVNULL,
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                  start_new_session=True)
                 return
             except OSError:
                 continue
-    print(f"ブラウザーを起動できません。{url} を開いてください。", file=sys.stderr)
+    print(f"ブラウザを起動できませんでした。{url} を手動で開いてください。", file=sys.stderr)
 
 
 def main():
-    parser = argparse.ArgumentParser(description="ピアノ練習ゲームを起動します。")
-    parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="待ち受けポート（既定値: 23741）")
-    parser.add_argument("--no-browser", action="store_true", help="ブラウザーを開きません。")
+    parser = argparse.ArgumentParser(description="ピアノ練習ツールを起動します。")
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="待ち受けポート番号（デフォルト: 23741）")
+    parser.add_argument("--no-browser", action="store_true", help="ブラウザを自動で開かない")
+    parser.add_argument("--latency", type=parse_latency, default=DEFAULT_LATENCY,
+                        help="ブラウザに渡す PIPEWIRE_LATENCY（デフォルト: 128/48000）。default で未指定にする")
     args = parser.parse_args()
     if not 1 <= args.port <= 65535:
         parser.error("ポート番号は 1〜65535 を指定してください。")
@@ -54,14 +79,14 @@ def main():
     except OSError as error:
         if error.errno == errno.EADDRINUSE and serves_game(args.port):
             if not args.no_browser:
-                open_browser(url)
+                open_browser(url, args.latency)
             return 0
-        print(f"{url} で起動できません。{error.strerror or error}", file=sys.stderr)
+        print(f"{url} で起動できませんでした。{error.strerror or error}", file=sys.stderr)
         return 1
     with server:
         print(url, flush=True)
         if not args.no_browser:
-            open_browser(url)
+            open_browser(url, args.latency)
         try:
             server.serve_forever()
         except KeyboardInterrupt:

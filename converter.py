@@ -1,14 +1,12 @@
 """Chart v1 is the shared wire format.
 
-Notes are sorted by (start, pitch), with pitch, start, duration, velocity (1–127),
-and hand (R or L). Bars have number, start, end, beats, num, and den. Chords
+Notes are sorted by (start, pitch), with pitch, name (spelled as in the score,
+such as E♭4), start, duration, velocity (1–127), and hand (R or L). Bars have number, start, end, beats, num, and den. Chords
 have time and symbol. Tempos have time and bpm. All times are in seconds.
-Metadata includes version, id, title, composer, duration, warnings, and
-youtube (null or {videoId, offsetSec}).
+Metadata includes version, id, title, composer, duration, and warnings.
 """
 
 from bisect import bisect_right
-from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from fractions import Fraction
 from hashlib import sha256
@@ -16,7 +14,6 @@ from io import BytesIO
 from pathlib import Path
 import math
 import re
-import struct
 import xml.etree.ElementTree as ET
 import zipfile
 import zlib
@@ -27,9 +24,11 @@ MAX_XML = 32 * 1024 * 1024
 MAX_BARS = 20000
 MAX_NOTES = 200000
 DEFAULT_TEMPO = 500000
-MIDI_PPQ = 15360
-MIDI_TAG = b"piano-rhythm:v1:"
+DEFAULT_VELOCITY = 85
+UNSUPPORTED = "MuseScore 形式（.mscz / .mxl / .musicxml）のみ対応しています。"
 PITCH_CLASSES = dict(zip("CDEFGAB", (0, 2, 4, 5, 7, 9, 11)))
+SHARP_NAMES = ("C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "A♯", "B")
+ACCIDENTALS = {0: "", 1: "♯", -1: "♭", 2: "𝄪", -2: "𝄫"}
 BEAT_UNITS = {
     name: Fraction(4, 2**i)
     for i, name in enumerate(("whole", "half", "quarter", "eighth", "16th",
@@ -75,6 +74,7 @@ class Note:
     length: Fraction
     velocity: int
     hand: str = ""
+    name: str = ""
 
 
 @dataclass(frozen=True)
@@ -122,8 +122,8 @@ def score_chart(score, chart_id, fallback_title):
     for note in score.notes:
         start = clock.to_seconds(note.start)
         end = clock.to_seconds(note.start + note.length)
-        notes.append(dict(pitch=note.pitch, start=start, duration=end - start,
-                          velocity=note.velocity, hand=note.hand))
+        notes.append(dict(pitch=note.pitch, name=note.name or sharp_name(note.pitch), start=start,
+                          duration=end - start, velocity=note.velocity, hand=note.hand))
     notes.sort(key=lambda note: (note["start"], note["pitch"]))
     bars = []
     for bar in score.bars:
@@ -138,13 +138,24 @@ def score_chart(score, chart_id, fallback_title):
     return dict(
         version=1, id=chart_id, title=(score.title or fallback_title)[:250],
         composer=score.composer[:250], duration=clock.to_seconds(score.end),
-        notes=notes, bars=bars, warnings=sorted(score.warnings), youtube=None,
+        notes=notes, bars=bars, warnings=sorted(score.warnings),
         chords=[dict(time=clock.to_seconds(pos), symbol=symbol)
                 for pos, symbol in sorted(score.chords.items()) if 0 <= pos <= score.end],
         tempos=[dict(time=t, bpm=60000000 / value)
                 for pos, t, value in zip(clock.positions, clock.seconds, clock.values)
                 if pos <= score.end],
     )
+
+
+def sharp_name(pitch):
+    return SHARP_NAMES[pitch % 12] + str(pitch // 12 - 1)
+
+
+def spelled_name(step, alter, pitch):
+    natural = pitch - alter
+    if alter not in ACCIDENTALS or natural % 12 != PITCH_CLASSES[step]:
+        return ""
+    return step + ACCIDENTALS[alter] + str(natural // 12 - 1)
 
 
 def xml_root(raw):
@@ -158,17 +169,17 @@ def xml_root(raw):
     return root
 
 
-def mxl_root(raw):
+def archive_root(raw, label, suffixes, tags, required_child=None):
     with zipfile.ZipFile(BytesIO(raw)) as archive:
         entries = archive.infolist()
         if sum(item.file_size for item in entries) > MAX_XML:
-            raise ConversionError("展開後の MXL が大きすぎます。")
+            raise ConversionError(f"展開後の {label} が大きすぎます。")
         files = {item.filename: item for item in entries if not item.is_dir()}
 
         def read_root(name):
             entry = files[name]
             if entry.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
-                raise ConversionError("MXL の圧縮形式に対応していません。")
+                raise ConversionError(f"{label} の圧縮形式に対応していません。")
             with archive.open(entry) as stream:
                 return xml_root(stream.read(entry.file_size + 1))
 
@@ -176,21 +187,30 @@ def mxl_root(raw):
         if "META-INF/container.xml" in files:
             try:
                 container = read_root("META-INF/container.xml")
-                for entry in container.findall(".//rootfile"):
-                    if entry.get("full-path") in files:
-                        candidates.append(entry.get("full-path"))
+                container_paths = [
+                    path for entry in container.findall(".//rootfile")
+                    if (path := entry.get("full-path")) in files
+                ]
+                # MuseScore 4 lists score_style.mss (also <museScore>) before the .mscx score in container.xml.
+                candidates.extend(
+                    path for path in container_paths
+                    if path.lower().endswith(suffixes) and not path.startswith("Excerpts/")
+                )
+                candidates.extend(container_paths)
             except ET.ParseError:
                 pass
-        candidates.extend(name for name in files if not name.startswith("META-INF/") and
-                          name.lower().endswith((".xml", ".musicxml")))
+        # MuseScore keeps each part's excerpt as its own score; the full score must win.
+        candidates.extend(sorted((name for name in files if not name.startswith("META-INF/") and
+                                  name.lower().endswith(suffixes)),
+                                 key=lambda name: name.startswith("Excerpts/")))
         for name in dict.fromkeys(candidates):
             try:
                 root = read_root(name)
             except ET.ParseError:
                 continue
-            if root.tag in ("score-partwise", "score-timewise"):
+            if root.tag in tags and (required_child is None or root.find(required_child) is not None):
                 return root
-    raise ConversionError("MXL に譜面ファイルが見つかりません。")
+    raise ConversionError(f"{label} に譜面ファイルが見つかりません。")
 
 
 def meter_from_xml(node, current):
@@ -214,7 +234,7 @@ def microseconds(bpm):
         raise ConversionError("テンポは正の数で指定してください。")
     value = round(60000000 / bpm)
     if not 1 <= value <= 0xFFFFFF:
-        raise ConversionError("MIDI で表現できるテンポの範囲を超えています。")
+        raise ConversionError("扱えるテンポの範囲を超えています。")
     return value
 
 
@@ -243,8 +263,7 @@ def chord_symbol(node):
         if not step:
             return ""
         alter = Fraction(node.findtext(f"{which}/{which}-alter", "0"))
-        accidentals = {0: "", 1: "♯", -1: "♭", 2: "𝄪", -2: "𝄫"}
-        return step + accidentals.get(alter, f"({alter})")
+        return step + ACCIDENTALS.get(alter, f"({alter})")
 
     kind = node.find("kind")
     quality = (kind.text or "").strip() if kind is not None else "major"
@@ -352,16 +371,17 @@ def read_part(part, warnings):
                 continue
             staff = int(event.findtext("staff", "1"))
             multi_staff |= staff > 1
-            key = round(12 * (int(pitch.findtext("octave")) + 1)
-                        + PITCH_CLASSES[pitch.findtext("step")]
-                        + Fraction(pitch.findtext("alter", "0"))
-                        + transpositions.get(staff, transpositions[0]))
+            step = pitch.findtext("step")
+            alter = Fraction(pitch.findtext("alter", "0"))
+            transposition = transpositions.get(staff, transpositions[0])
+            key = round(12 * (int(pitch.findtext("octave")) + 1) + PITCH_CLASSES[step] + alter + transposition)
             if not 21 <= key <= 108:
                 warnings.add("88 鍵の範囲外の音符は省略しました。")
                 continue
             velocity = max(1, min(127, round(float(event.get("dynamics", "94.4")) * .9)))
+            name = spelled_name(step, int(alter), key) if not transposition and alter.denominator == 1 else ""
             ties = {item.get("type") for item in event.findall("tie") + event.findall("notations/tied")}
-            measure.notes.append(XmlNote(Note(key, onset, length, velocity),
+            measure.notes.append(XmlNote(Note(key, onset, length, velocity, name=name),
                                         event.findtext("voice", "1"), staff, ties))
     return measures, multi_staff
 
@@ -494,7 +514,7 @@ def parse_xml(root):
                 if tail is not None and tail.start + tail.length == start:
                     tail.length += original.length
                 else:
-                    tail = Note(original.pitch, start, original.length, original.velocity, hand)
+                    tail = Note(original.pitch, start, original.length, original.velocity, hand, original.name)
                     score.notes.append(tail)
                     if len(score.notes) > MAX_NOTES:
                         raise ConversionError("音符が多すぎます。譜面を分割してください。")
@@ -509,287 +529,218 @@ def split_hand(pitch):
     return "R" if pitch >= 60 else "L"
 
 
-class MidiReader:
-    def __init__(self, data):
-        self.data = memoryview(data)
-        self.pos = 0
+GRACE_BEFORE = {"acciaccatura", "appoggiatura", "grace4", "grace16", "grace32"}
+GRACE_AFTER = {"grace8after", "grace16after", "grace32after"}
+ACCIACCATURA = Fraction(1, 8)
+STAFF_HANDS = ("R", "L")
 
-    def __bool__(self):
-        return self.pos < len(self.data)
 
-    def read(self, size):
-        end = self.pos + size
-        if end > len(self.data):
-            raise ConversionError("MIDI ファイルが途中で切れています。")
-        chunk = self.data[self.pos:end]
-        self.pos = end
-        return chunk
+def tpc_spelling(tpc):
+    if not -1 <= tpc <= 33:
+        return None
+    return "FCGDAEB"[(tpc + 1) % 7], (tpc + 1) // 7 - 2
 
-    def byte(self):
-        return self.read(1)[0]
 
-    def number(self, size):
-        return int.from_bytes(self.read(size), "big")
+def tpc_name(pitch, tpc):
+    spelling = tpc_spelling(tpc)
+    return spelled_name(*spelling, pitch) if spelling else ""
 
-    def vlq(self):
-        value = 0
-        for _ in range(4):
-            byte = self.byte()
-            value = value * 128 + (byte & 127)
-            if byte < 128:
-                return value
-        raise ConversionError("MIDI の可変長数値が不正です。")
+
+def mscx_harmony(node):
+    def name(tag):
+        text = node.findtext(f".//{tag}")
+        spelling = tpc_spelling(int(text)) if text else None
+        return spelling[0] + ACCIDENTALS[spelling[1]] if spelling else ""
+
+    root, suffix, bass = name("root"), node.findtext(".//name") or "", name("base")
+    if not root:
+        return suffix.strip()
+    return root + suffix + ("/" + bass if bass else "")
+
+
+def mscx_length(event, fallback_measure=Fraction(4)):
+    kind = event.findtext("durationType")
+    if kind == "measure":
+        duration = event.findtext("duration")
+        return Fraction(duration) * 4 if duration else fallback_measure
+    dots = int(event.findtext("dots", "0"))
+    if not 0 <= dots <= 8:
+        raise ConversionError("付点の数が多すぎます。")
+    return BEAT_UNITS[kind] * (2 - Fraction(1, 2**dots))
 
 
 @dataclass
-class MidiTrack:
-    name: str = ""
+class MscxNote:
+    note: Note
+    tie_start: bool
+    tie_stop: bool
+
+
+@dataclass
+class MscxMeasure:
+    length: Fraction | None
+    meter: Meter | None = None
     notes: list = field(default_factory=list)
     tempos: dict = field(default_factory=dict)
-    meters: dict = field(default_factory=dict)
-    marks: list = field(default_factory=list)
-    end: int = 0
-    unclosed: int = 0
-    out_of_range: bool = False
+    chords: dict = field(default_factory=dict)
 
 
-def read_midi_track(reader, ppq):
-    track = MidiTrack()
-    held = defaultdict(deque)
-    tick, running = 0, None
-    while reader:
-        tick += reader.vlq()
-        status = reader.byte()
-        first_data = None
-        if status < 128:
-            first_data, status = status, running
-            if status is None:
-                raise ConversionError("MIDI のランニングステータスが不正です。")
-        elif status < 240:
-            running = status
-        else:
-            running = None
-        if status == 255:
-            kind = reader.byte()
-            data = reader.read(reader.vlq())
-            if kind == 0x2F:
-                break
-            if kind == 3:
-                track.name = bytes(data).decode("utf-8", "replace").strip()
-            elif kind == 0x51 and len(data) == 3 and (tempo := int.from_bytes(data, "big")):
-                track.tempos[tick] = tempo
-            elif kind == 0x58 and len(data) == 4 and data[0] and data[1] <= 10:
-                track.meters[tick] = Meter(data[0], 2 ** data[1])
-            elif kind == 0x7F and len(data) <= 64 and bytes(data).startswith(MIDI_TAG):
-                mark = re.fullmatch(rb"(\d{1,12}),(\d{1,3}),(\d{1,4}),(\d{1,3})", bytes(data)[len(MIDI_TAG):])
-                if mark:
-                    number, num, den, beats = map(int, mark.groups())
-                    if 1 <= beats <= num <= 255 and 1 <= den <= 1024:
-                        track.marks.append((tick, number, Meter(num, den), beats))
-        elif status in (0xF0, 0xF7):
-            reader.read(reader.vlq())
-        elif status < 240:
-            kind, channel = status >> 4, status & 15
-            pitch = reader.byte() if first_data is None else first_data
-            value = reader.byte() if kind not in (12, 13) else 0
-            if pitch > 127 or value > 127:
-                raise ConversionError("MIDI のデータバイトが不正です。")
-            if kind not in (8, 9) or channel == 9:
-                continue
-            if not 21 <= pitch <= 108:
-                track.out_of_range = True
-                continue
-            if kind == 9 and value:
-                held[channel, pitch].append((tick, value))
-            elif held[channel, pitch]:
-                start, velocity = held[channel, pitch].popleft()
-                if tick > start:
-                    track.notes.append(Note(pitch, Fraction(start, ppq), Fraction(tick - start, ppq), velocity))
-        else:
-            raise ConversionError("未対応の MIDI イベントです。")
-    else:
-        raise ConversionError("MIDI トラックの終端がありません。")
-    for (_, pitch), pending in held.items():
-        for start, velocity in pending:
-            end = max(tick, start + 1)
-            track.notes.append(Note(pitch, Fraction(start, ppq), Fraction(end - start, ppq), velocity))
-            track.unclosed += 1
-    track.end = tick
-    return track
+def chord_notes(chord, start, length, warnings):
+    notes = []
+    for node in chord.findall("Note"):
+        pitch = int(node.findtext("pitch"))
+        if not 21 <= pitch <= 108:
+            warnings.add("88 鍵の範囲外の音符は省略しました。")
+            continue
+        tpc = node.findtext("tpc")
+        name = tpc_name(pitch, int(tpc)) if tpc else ""
+        tie_start = node.find("Spanner[@type='Tie']/next") is not None or node.find("Tie") is not None
+        tie_stop = node.find("Spanner[@type='Tie']/prev") is not None or node.find("endSpanner") is not None
+        notes.append(MscxNote(Note(pitch, start, length, DEFAULT_VELOCITY, name=name), tie_start, tie_stop))
+    return notes
 
 
-def midi_bars(end_tick, ppq, meters, marks):
-    if len(marks) > MAX_BARS:
+def read_mscx_measure(node, warnings, current_meter=Meter()):
+    length = node.get("len")
+    measure = MscxMeasure(Fraction(length) * 4 if length else None)
+    if node.find("startRepeat") is not None or node.find("endRepeat") is not None:
+        warnings.add("反復記号は展開せず、書かれた順に並べました。")
+    active_meter = current_meter
+    for voice in node.findall("voice"):
+        cursor = Fraction(0)
+        tuplets, nested, graces = {}, [], []
+        for event in voice:
+            tag = event.tag
+            if tag == "TimeSig":
+                sig_n, sig_d = event.findtext("sigN"), event.findtext("sigD")
+                if not sig_n or not sig_d:
+                    continue
+                num, den = int(sig_n), int(sig_d)
+                if not 1 <= num <= 255 or not 1 <= den <= 1024:
+                    raise ConversionError("拍子を読み込めません。")
+                measure.meter = active_meter = Meter(num, den)
+            elif tag == "Tempo":
+                tempo_text = event.findtext("tempo")
+                if tempo_text:
+                    measure.tempos[cursor] = microseconds(float(tempo_text) * 60)
+            elif tag == "Harmony":
+                if symbol := mscx_harmony(event):
+                    measure.chords[cursor] = symbol
+            elif tag == "Jump":
+                warnings.add("D.C.・D.S. などの移動記号は省略しました。")
+            elif tag == "location":
+                cursor += Fraction(event.findtext("fractions", "0")) * 4
+            elif tag == "Tuplet":
+                # MuseScore 3 names tuplets by id; MuseScore 4 brackets them with <endTuplet/>.
+                parent = event.findtext("Tuplet")
+                ratio = (Fraction(int(event.findtext("normalNotes")), int(event.findtext("actualNotes")))
+                         * (tuplets[parent] if parent else nested[-1] if nested else 1))
+                if event.get("id"):
+                    tuplets[event.get("id")] = ratio
+                else:
+                    nested.append(ratio)
+            elif tag == "endTuplet":
+                if nested:
+                    nested.pop()
+            elif tag in ("Chord", "Rest"):
+                tuplet = event.findtext("Tuplet")
+                fallback = measure.length or active_meter.length
+                length = mscx_length(event, fallback) * (tuplets[tuplet] if tuplet else nested[-1] if nested else 1)
+                kinds = {child.tag for child in event}
+                if tag == "Chord" and kinds & GRACE_AFTER:
+                    warnings.add("後打ちの装飾音符は省略しました。")
+                    continue
+                if tag == "Chord" and kinds & GRACE_BEFORE:
+                    graces.append((event, length, "acciaccatura" in kinds))
+                    continue
+                onset = cursor
+                if tag == "Chord":
+                    # Grace notes take their time from the start of the main note, as MuseScore plays them.
+                    for grace, written, short in graces:
+                        steal = min(ACCIACCATURA if short else written, (cursor + length - onset) / 2)
+                        measure.notes.extend(chord_notes(grace, onset, steal, warnings))
+                        onset += steal
+                    measure.notes.extend(chord_notes(event, onset, cursor + length - onset, warnings))
+                graces.clear()
+                cursor += length
+    return measure
+
+
+def parse_mscx(root):
+    if root.tag != "museScore":
+        raise ConversionError("MuseScore の譜面ではありません。")
+    if not re.match(r"[3-9]\.", root.get("version", "")):
+        raise ConversionError("MuseScore 3 以降で保存した .mscz を選んでください。")
+    node = root.find("Score")
+    if node is None:
+        raise ConversionError("MuseScore の譜面ではありません。")
+    meta = {tag.get("name"): (tag.text or "").strip() for tag in node.findall("metaTag")}
+    score = Score(title=meta.get("workTitle", ""), composer=meta.get("composer", ""))
+    staves = [staff for staff in node.findall("Staff") if staff.find("Measure") is not None]
+    if len(staves) > len(STAFF_HANDS):
+        score.warnings.add("3段目以降の譜表は省略しました。")
+    staves = [staff.findall("Measure") for staff in staves[:len(STAFF_HANDS)]]
+    if max(map(len, staves), default=0) > MAX_BARS:
         raise ConversionError("小節が多すぎます。譜面を分割してください。")
-    if marks and marks[0][0] == 0:
-        valid = all(a[0] < b[0] for a, b in zip(marks, marks[1:]))
-        if valid and marks[-1][0] < end_tick:
-            ends = [mark[0] for mark in marks[1:]] + [end_tick]
-            return [Bar(number, Fraction(start, ppq), Fraction(end, ppq), meter, beats)
-                    for (start, number, meter, beats), end in zip(marks, ends)]
-    bars = []
-    changes = sorted(meters.items())
-    for index, (tick, meter) in enumerate(changes):
-        position = Fraction(tick, ppq)
-        stop_tick = min(end_tick, changes[index + 1][0]) if index + 1 < len(changes) else end_tick
-        stop = Fraction(stop_tick, ppq)
-        while position < stop:
-            end = min(position + meter.length, stop)
-            bars.append(Bar(len(bars) + 1, position, end, meter))
-            position = end
-            if len(bars) > MAX_BARS:
-                raise ConversionError("小節が多すぎます。譜面を分割してください。")
-    return bars
-
-
-def parse_midi(raw):
-    file = MidiReader(raw)
-    if file.read(4) != b"MThd":
-        raise ConversionError("MIDI のヘッダーが見つかりません。")
-    header = MidiReader(file.read(file.number(4)))
-    format_type, count, ppq = (header.number(2) for _ in range(3))
-    if format_type not in (0, 1) or not count or (format_type == 0 and count != 1):
-        raise ConversionError("MIDI はフォーマット 0 または 1 を指定してください。")
-    if ppq & 0x8000:
-        raise ConversionError("SMPTE 時間の MIDI には対応していません。")
-    if not ppq:
-        raise ConversionError("MIDI の分解能が不正です。")
-    tracks = []
-    while len(tracks) < count:
-        kind = file.read(4)
-        reader = MidiReader(file.read(file.number(4)))
-        if kind == b"MTrk":
-            tracks.append(read_midi_track(reader, ppq))
-    score = Score()
-    meters = {0: Meter()}
-    for track in tracks:
-        score.tempos.update({Fraction(tick, ppq): us for tick, us in track.tempos.items()})
-        meters.update(track.meters)
-    marks = tracks[0].marks
-    named_pair = bool(marks) and [track.name for track in tracks] == ["Right Hand", "Left Hand"]
-    played = [track for track in tracks if track.notes]
-    if named_pair:
-        assignments = zip(tracks, ("R", "L"))
-    elif len(played) == 2:
-        high, low = sorted(played, key=lambda t: sum(n.pitch for n in t.notes) / len(t.notes), reverse=True)
-        assignments = ((high, "R"), (low, "L"))
-    else:
-        assignments = ((track, "") for track in played)
-    for track, hand in assignments:
-        for note in track.notes:
-            note.hand = hand or split_hand(note.pitch)
-        score.notes.extend(track.notes)
-    if any(track.out_of_range for track in tracks):
-        score.warnings.add("88 鍵の範囲外の音符は省略しました。")
-    if count_unclosed := sum(track.unclosed for track in tracks):
-        score.warnings.add(f"終端のない音符 {count_unclosed} 個をトラック終端で閉じました。")
-    if not named_pair and tracks[0].name and (len(tracks) == 1 or not tracks[0].notes):
-        score.title = tracks[0].name
-    score.end = max(Fraction(max(track.end for track in tracks), ppq),
-                    max((note.start + note.length for note in score.notes), default=0))
-    score.bars = midi_bars(round(score.end * ppq), ppq, meters, marks)
+    rows = []
+    for measures in staves:
+        staff_meter = Meter()
+        staff_rows = []
+        for measure in measures:
+            parsed = read_mscx_measure(measure, score.warnings, staff_meter)
+            if parsed.meter:
+                staff_meter = parsed.meter
+            staff_rows.append(parsed)
+        rows.append(staff_rows)
+    meter = Meter()
+    position = Fraction(0)
+    next_number = 1
+    ties = {}
+    for index, first in enumerate(rows[0] if rows else []):
+        row = [measures[index] for measures in rows if index < len(measures)]
+        meter = next((measure.meter for measure in row if measure.meter), meter)
+        length = first.length or meter.length
+        number = 0 if index == 0 and length < meter.length else next_number
+        next_number = number + 1
+        score.bars.append(Bar(number, position, position + length, meter))
+        for hand, measure in zip(STAFF_HANDS, row):
+            score.tempos.update({position + at: tempo for at, tempo in measure.tempos.items()})
+            score.chords.update({position + at: symbol for at, symbol in measure.chords.items()})
+            for item in measure.notes:
+                note = item.note
+                note.start += position
+                note.hand = hand
+                key = hand, note.pitch
+                tail = ties.pop(key, None) if item.tie_stop else None
+                if tail is not None and tail.start + tail.length == note.start:
+                    tail.length += note.length
+                else:
+                    tail = note
+                    score.notes.append(note)
+                if item.tie_start:
+                    ties[key] = tail
+        position += length
+    score.end = position
     return score
 
 
-def vlq(value):
-    if not 0 <= value < 1 << 28:
-        raise ConversionError("MIDI のイベント間隔が長すぎます。")
-    data = bytearray([value & 127])
-    value >>= 7
-    while value:
-        data.append(128 | (value & 127))
-        value >>= 7
-    return bytes(reversed(data))
-
-
-def meta(kind, data):
-    return bytes((255, kind)) + vlq(len(data)) + data
-
-
-def pack_track(events, end):
-    data = bytearray()
-    previous = 0
-    for tick, _, message in sorted(events):
-        data.extend(vlq(tick - previous))
-        data.extend(message)
-        previous = tick
-    data.extend(vlq(max(end, previous) - previous))
-    data.extend(meta(0x2F, b""))
-    return b"MTrk" + struct.pack(">I", len(data)) + data
-
-
-def write_midi(chart):
-    seconds = [event["time"] for event in chart["tempos"]]
-    tempos = [microseconds(event["bpm"]) for event in chart["tempos"]]
-    positions = [0]
-    rendered_seconds = [0.0]
-    for i in range(1, len(seconds)):
-        seconds_per_tick = tempos[i - 1] / (MIDI_PPQ * 1e6)
-        span = max(1, round((seconds[i] - rendered_seconds[-1]) / seconds_per_tick))
-        positions.append(positions[-1] + span)
-        rendered_seconds.append(rendered_seconds[-1] + span * seconds_per_tick)
-
-    def tick(time):
-        i = bisect_right(seconds, time) - 1
-        delta = round((time - rendered_seconds[i]) * MIDI_PPQ * 1e6 / tempos[i])
-        position = positions[i] + max(0, delta)
-        return min(position, positions[i + 1]) if i + 1 < len(positions) else position
-
-    tracks = {
-        "R": [(0, 0, meta(3, b"Right Hand"))],
-        "L": [(0, 0, meta(3, b"Left Hand"))],
-    }
-    conductor = tracks["R"]
-    for pos, us in zip(positions, tempos):
-        conductor.append((pos, 1, meta(0x51, us.to_bytes(3, "big"))))
-    previous_meter = None
-    for bar in chart["bars"]:
-        pos = tick(bar["start"])
-        num, den = bar["num"], bar["den"]
-        if (num, den) != previous_meter and den & (den - 1) == 0:
-            conductor.append((pos, 2, meta(0x58, bytes((num, den.bit_length() - 1, 24, 8)))))
-        previous_meter = (num, den)
-        # Time signatures alone cannot describe a pickup or a partial bar.
-        marker = f"{bar['number']},{num},{den},{len(bar['beats'])}".encode()
-        conductor.append((pos, 3, meta(0x7F, MIDI_TAG + marker)))
-    channels = [channel for channel in range(16) if channel != 9]
-    hand_channels = {"R": channels, "L": channels[1:] + channels[:1]}
-    active = defaultdict(dict)
-    for note in chart["notes"]:
-        start = tick(note["start"])
-        end = max(start + 1, tick(note["start"] + note["duration"]))
-        pitch, hand = note["pitch"], note["hand"]
-        used_until = active[pitch]
-        channel = next((ch for ch in hand_channels[hand] if used_until.get(ch, -1) <= start), None)
-        if channel is None:
-            raise ConversionError("同じ高さで重なる音符が多すぎて MIDI に書き出せません。")
-        used_until[channel] = end
-        tracks[hand].append((start, 5, bytes((0x90 | channel, pitch, note["velocity"]))))
-        tracks[hand].append((end, 4, bytes((0x80 | channel, pitch, 0))))
-    end = tick(chart["duration"])
-    return b"MThd" + struct.pack(">IHHH", 6, 1, 2, MIDI_PPQ) + b"".join(
-        pack_track(events, end) for events in tracks.values()
-    )
-
-
 def convert(name, raw):
+    path = Path(name)
+    suffix = path.suffix.lower()
+    if suffix not in (".mscz", ".mxl", ".musicxml"):
+        raise ConversionError(UNSUPPORTED)
     if not raw:
         raise ConversionError("ファイルが空です。")
     if len(raw) > MAX_UPLOAD:
         raise ConversionError("ファイルは 12 MiB 以下にしてください。")
-    path = Path(name)
-    suffix = path.suffix.lower()
     try:
-        if suffix in (".mid", ".midi"):
-            score = parse_midi(raw)
+        if suffix == ".mscz":
+            score = parse_mscx(archive_root(raw, "MSCZ", (".mscx",), ("museScore",), required_child="Score"))
         elif suffix == ".mxl":
-            score = parse_xml(mxl_root(raw))
-        elif suffix in (".xml", ".musicxml"):
-            score = parse_xml(xml_root(raw))
+            score = parse_xml(archive_root(raw, "MXL", (".xml", ".musicxml"), ("score-partwise", "score-timewise")))
         else:
-            raise ConversionError("MusicXML（.musicxml / .xml / .mxl）か MIDI（.mid / .midi）を選んでください。")
-        chart = score_chart(score, "import-" + sha256(raw).hexdigest(), path.stem or "読み込んだ譜面")
-        return chart, write_midi(chart)
+            score = parse_xml(xml_root(raw))
+        return score_chart(score, "import-" + sha256(raw).hexdigest(), path.stem or "読み込んだ譜面")
     except ConversionError:
         raise
     except (ET.ParseError, zipfile.BadZipFile, ValueError, TypeError, KeyError,

@@ -1,7 +1,7 @@
 import { lowerBound } from './timeline.mjs';
 
 export const WINDOW_MS = 160;
-export const GRADE = ['PERFECT', 'GREAT', 'GOOD', 'MISS', 'WRONG'];
+export const OFFSET_LIMIT_MS = 100;
 const INDEX = entry => entry.note.start;
 const EPSILON = 1e-7;
 
@@ -19,10 +19,9 @@ export function onsetGroups(notes) {
   return groups;
 }
 
-function gradeTiming(ms) {
-  if (ms <= 50 + EPSILON) return 'PERFECT';
-  if (ms <= 100 + EPSILON) return 'GREAT';
-  return 'GOOD';
+export function judgeOffset(value) {
+  const ms = Math.round(Number(value) / 5) * 5;
+  return Number.isFinite(ms) ? Math.max(-OFFSET_LIMIT_MS, Math.min(OFFSET_LIMIT_MS, ms)) : 0;
 }
 
 export class Judge {
@@ -39,9 +38,6 @@ export class Judge {
     this.floor = -Infinity;
     this.cursor = 0;
     this.hand = 'both';
-    this.revision = 0;
-    this.stats = { counts: Object.fromEntries(GRADE.map(grade => [grade, 0])),
-      combo: 0, bestCombo: 0, accuracy: null };
   }
 
   resetFrom(position) {
@@ -49,10 +45,6 @@ export class Judge {
     this.judged = new Set(this.events.filter(event => event.index !== null).map(event => event.index));
     this.floor = position;
     this.cursor = lowerBound(this.notes, position - EPSILON, INDEX);
-    this.stats = { counts: Object.fromEntries(GRADE.map(grade => [grade, 0])),
-      combo: 0, bestCombo: 0, accuracy: null };
-    for (const event of this.events) this.count(event.grade);
-    this.revision++;
   }
 
   isJudgedHand(note) {
@@ -64,27 +56,17 @@ export class Judge {
       !this.judged.has(entry.index);
   }
 
-  count(grade) {
-    const { counts } = this.stats;
-    counts[grade]++;
-    this.stats.combo = grade === 'MISS' || grade === 'WRONG' ? 0 : this.stats.combo + 1;
-    this.stats.bestCombo = Math.max(this.stats.bestCombo, this.stats.combo);
-    const total = GRADE.reduce((sum, item) => sum + counts[item], 0);
-    this.stats.accuracy = (counts.PERFECT + .8 * counts.GREAT + .5 * counts.GOOD) / total;
-  }
-
-  record(grade, entry, time, pitch, hand) {
+  record(grade, entry, time, pitch, hand, expected = null) {
     const event = {
       grade,
       index: entry?.index ?? null,
       time: entry?.note.start ?? time,
       pitch: entry?.note.pitch ?? pitch,
       hand: entry?.note.hand ?? hand,
+      expected: expected?.index ?? null,
     };
     if (entry) this.judged.add(entry.index);
     this.events.push(event);
-    this.count(grade);
-    this.revision++;
     return event;
   }
 
@@ -111,9 +93,7 @@ export class Judge {
         closestDistance = distance;
       }
     }
-    if (closest) {
-      return this.record(waiting ? 'PERFECT' : gradeTiming(1000 * closestDistance / rate), closest);
-    }
+    if (closest) return this.record('HIT', closest);
     if (this.hand !== 'both') {
       const samePitch = this.byPitch.get(pitch) ?? [];
       const nearby = lowerBound(samePitch, time - window - EPSILON, INDEX);
@@ -122,6 +102,12 @@ export class Judge {
       }
       if (group?.entries.some(entry => entry.note.pitch === pitch && !this.isJudgedHand(entry.note))) return null;
     }
-    return this.record('WRONG', null, time, pitch, this.hand === 'both' ? (pitch >= 60 ? 'R' : 'L') : this.hand);
+    const candidates = group ? group.entries.filter(entry => this.pending(entry)) : this.notes.slice(
+      lowerBound(this.notes, time - window - EPSILON, INDEX),
+      lowerBound(this.notes, time + window + EPSILON, INDEX)).filter(entry => this.pending(entry));
+    const expected = candidates.reduce((best, entry) => !best ||
+      Math.abs(entry.note.pitch - pitch) < Math.abs(best.note.pitch - pitch) ? entry : best, null);
+    return this.record('WRONG', null, time, pitch,
+      this.hand === 'both' ? (pitch >= 60 ? 'R' : 'L') : this.hand, expected);
   }
 }

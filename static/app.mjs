@@ -1,47 +1,32 @@
 import { PianoAudio } from './audio.mjs';
 import { Input, MidiInput, OCTAVE_RANGE, editable, pcPitch } from './input.mjs';
-import { GRADE } from './judge.mjs';
+import { judgeOffset } from './judge.mjs';
 import { Practice, PREROLL } from './practice.mjs';
-import { pitchName, Roll } from './renderer.mjs';
-import { locate, lowerBound } from './timeline.mjs';
-import { videoIdFrom } from './video-time.mjs';
-import { VideoSync } from './youtube.mjs';
+import { Roll } from './renderer.mjs';
 
 const $ = id => document.getElementById(id);
-const stateNames = { stopped: '停止中', playing: '演奏中', waiting: '入力待ち', paused: '一時停止' };
-const handName = { R: '右手', L: '左手' };
-const storeKey = id => 'piano-rhythm:youtube:' + id;
-const ratePercent = rate => Math.round(100 * rate) + '%';
-const isoTime = value => {
-  const time = Math.floor(Math.abs(value));
-  return (value < -.001 ? '−' : '') + Math.floor(time / 60) + ':' + String(time % 60).padStart(2, '0');
-};
+const offsetKey = 'piano-rhythm:judge-offset';
+const signedMs = ms => (ms > 0 ? '+' : ms < 0 ? '−' : '±') + Math.abs(ms) + ' ms';
+const rateLabel = rate => rate.toFixed(2) + 'x';
 const text = (node, value) => {
   if (node.textContent !== value) node.textContent = value;
 };
 
 const ui = Object.fromEntries([
-  'charts', 'download', 'library-status', 'import-button', 'file-input', 'track-title', 'track-detail',
-  'measure-readout', 'transport-state', 'chord', 'feedback', 'accuracy', 'combo', 'best-combo',
-  'log', 'log-count', 'log-placeholder', 'octave-down', 'octave-up', 'octave-value',
-  'video-panel', 'video-form', 'video-url', 'video-status', 'video-frame', 'offset', 'play', 'stop',
-  'play-icon', 'play-label', 'position', 'duration', 'seek', 'speed', 'speed-value',
-  'loop-enabled', 'loop-start', 'loop-end', 'wait-mode', 'accompany', 'synth', 'metronome',
+  'charts', 'library-status', 'import-button', 'file-input', 'restart', 'play', 'play-icon', 'play-label',
+  'speed', 'speed-value', 'loop-enabled', 'loop-start', 'loop-end', 'retry-mistake-bar', 'backward-chain',
+  'backward-label', 'pass-rate', 'wait-mode', 'guide-sound', 'accompany', 'synth', 'metronome',
+  'judge-offset', 'judge-offset-value', 'settings',
 ].map(id => [id, $(id)]));
-const counts = Object.fromEntries(GRADE.map(grade => [grade, $(grade.toLowerCase())]));
 
 let game;
 let chartRequest = 0;
 let octave = 0;
-let feedbackUntil = 0;
-let scoreRevision = -1;
-let logEvents = null;
-let logAt = 0;
-let videoLink = null;
-let loadedVideoPanel = false;
 let requestedRate = 1;
+let inputOffsetMs = 0;
 
 const audio = new PianoAudio();
+audio.guide = ui['guide-sound'].checked;
 const roll = new Roll($('roll'), (pointerId, pitch, atMs) => {
   const source = 'pointer:' + pointerId;
   if (pitch === null) {
@@ -56,7 +41,7 @@ const input = new Input({
   press: (event, source) => {
     const result = game?.press(event);
     audio.press(event, source);
-    if (result) feedback(result, performance.now());
+    if (result) roll.flash(result, performance.now());
   },
   release: (event, source, last) => {
     if (last) game?.release(event);
@@ -66,44 +51,6 @@ const input = new Input({
 
 new MidiInput(input, $('midi-device'), $('midi-status'), $('midi-connect'));
 $('midi-connect').addEventListener('click', () => audio.resume());
-
-const video = new VideoSync(ui['video-frame'], {
-  status: (message, error = false) => {
-    text(ui['video-status'], message);
-    ui['video-status'].dataset.error = error;
-  },
-  rate: rate => {
-    if (!game) return;
-    const actual = video.snap(rate);
-    game.setRate(actual, performance.now());
-    updateRate(actual);
-  },
-  external: (playing, position, now) => {
-    if (!game) return;
-    if (playing && game.transport.state === 'waiting') return;
-    const distance = Math.abs(position - game.position(now));
-    if (playing) {
-      if (distance > .18) game.seek(position, now);
-      game.play(now);
-      video.adopted(game.epoch);
-    } else {
-      if (distance > .38 && game.transport.state === 'playing') game.seek(position, now);
-      game.pause(now);
-      video.adopted(game.epoch);
-    }
-  },
-  align: (position, now, jump) => {
-    if (!game) return;
-    if (jump) {
-      game.seek(position, now);
-      video.adopted(game.epoch);
-    } else {
-      const at = game.position(now);
-      const correction = Math.min(.025, Math.max(-.025, (position - at) * .18));
-      game.transport.anchorAt(at + correction, now);
-    }
-  },
-});
 
 async function request(path, init) {
   const reply = await fetch(path, init);
@@ -162,39 +109,19 @@ function installChart(chart) {
   game = new Practice(chart, performance.now());
   game.setRate(requestedRate, performance.now());
   game.setWait(ui['wait-mode'].checked, performance.now());
+  game.setRetryMistakeBar(ui['retry-mistake-bar'].checked, performance.now());
+  game.setPassRate(Number(ui['pass-rate'].value) / 100, performance.now());
   game.judge.hand = document.querySelector('input[name=hand]:checked').value;
+  game.inputOffsetMs = inputOffsetMs;
   roll.setChart(chart);
-  feedbackUntil = 0;
-  scoreRevision = -1;
-  text(ui['track-title'], chart.title);
-  ui['track-title'].title = chart.title;
   libraryStatus(chart.warnings.join(' '));
-  ui.download.href = '/api/charts/' + encodeURIComponent(chart.id) + '/midi';
-  ui.download.hidden = false;
-  text(ui.duration, isoTime(chart.duration));
-  ui.seek.max = chart.duration;
-  ui.seek.min = -PREROLL;
   for (const name of ['loop-start', 'loop-end']) {
     ui[name].replaceChildren(...chart.bars.map((bar, index) => new Option(String(bar.number), index)));
   }
   ui['loop-start'].selectedIndex = 0;
   ui['loop-end'].selectedIndex = chart.bars.length - 1;
   setLoop();
-  try {
-    videoLink = JSON.parse(localStorage.getItem(storeKey(chart.id))) ?? chart.youtube;
-  } catch {
-    videoLink = chart.youtube;
-  }
-  ui['video-url'].value = videoLink?.videoId ? 'https://youtu.be/' + videoLink.videoId : '';
-  ui.offset.value = (videoLink?.offsetSec ?? 0).toFixed(2);
-  if (ui['video-panel'].open) {
-    loadedVideoPanel = true;
-    video.load(videoLink?.videoId, videoLink?.offsetSec ?? 0);
-  } else {
-    loadedVideoPanel = false;
-    video.load(null, 0);
-  }
-  updateRate(game.transport.rate);
+  if (ui['backward-chain'].checked) game.setBackwardChain(true, performance.now());
 }
 
 function setLoop(changed) {
@@ -206,6 +133,10 @@ function setLoop(changed) {
   if (!enabled) {
     game.setLoop(null, performance.now());
     return;
+  }
+  if (ui['backward-chain'].checked) {
+    ui['backward-chain'].checked = false;
+    game.setBackwardChain(false, performance.now());
   }
   if (Number(start.value) > Number(end.value)) {
     if (changed === end) start.value = end.value;
@@ -221,83 +152,25 @@ function togglePlay() {
   game.toggle(performance.now());
 }
 
-function updateRate(rate) {
-  const percent = Math.round(100 * rate);
-  ui.speed.value = percent;
-  text(ui['speed-value'], ratePercent(rate));
-  ui['speed-value'].title = rate !== requestedRate && video.ready
-    ? '動画が対応している速度 ' + ratePercent(rate) + ' に調整しました。' : '';
-  if (ui['speed-value'].title) text(ui['video-status'], ui['speed-value'].title);
+function restart() {
+  if (!game) return;
+  game.seek(game.restartPosition(), performance.now());
 }
 
-function saveVideo() {
+function setInputOffset(value, save) {
+  inputOffsetMs = judgeOffset(value);
+  ui['judge-offset'].value = inputOffsetMs;
+  text(ui['judge-offset-value'], signedMs(inputOffsetMs));
+  if (game) game.inputOffsetMs = inputOffsetMs;
+  if (!save) return;
   try {
-    localStorage.setItem(storeKey(game.chart.id), JSON.stringify(videoLink));
-  } catch {
-    text(ui['video-status'], '動画設定を保存できませんでした。');
-  }
-}
-
-function applyOffset(value) {
-  if (!game || !Number.isFinite(value)) return;
-  const offsetSec = Math.round(value * 100) / 100;
-  ui.offset.value = offsetSec.toFixed(2);
-  videoLink = { videoId: videoLink?.videoId ?? '', offsetSec };
-  video.setOffset(offsetSec);
-  saveVideo();
+    localStorage.setItem(offsetKey, String(inputOffsetMs));
+  } catch {}
 }
 
 function changeOctave(amount) {
   octave = Math.max(OCTAVE_RANGE[0], Math.min(OCTAVE_RANGE[1], octave + amount));
-  text(ui['octave-value'], (octave > 0 ? '+' : '') + octave + ' oct');
-  ui['octave-down'].disabled = octave === OCTAVE_RANGE[0];
-  ui['octave-up'].disabled = octave === OCTAVE_RANGE[1];
   roll.setOctave(octave);
-}
-
-function feedback(event, now) {
-  roll.flash(event, now);
-  text(ui.feedback, event.grade);
-  ui.feedback.dataset.grade = event.grade;
-  feedbackUntil = now + 480;
-}
-
-function updateScore() {
-  const judge = game.judge;
-  if (judge.revision === scoreRevision) return;
-  scoreRevision = judge.revision;
-  const stats = judge.stats;
-  for (const grade of GRADE) text(counts[grade], String(stats.counts[grade]));
-  text(ui.accuracy, stats.accuracy === null ? '—' : (stats.accuracy * 100).toFixed(1) + '%');
-  text(ui.combo, String(stats.combo));
-  text(ui['best-combo'], '最高 ' + stats.bestCombo);
-  if (logEvents !== judge.events) {
-    logEvents = judge.events;
-    logAt = 0;
-    ui.log.replaceChildren();
-  }
-  const fragment = document.createDocumentFragment();
-  while (logAt < logEvents.length) {
-    const event = logEvents[logAt++];
-    if (!['MISS', 'WRONG'].includes(event.grade)) continue;
-    const time = locate(game.chart.bars, event.time);
-    const row = document.createElement('li');
-    const button = document.createElement('button');
-    button.type = 'button';
-    const label = document.createElement('span');
-    label.textContent = '小節 ' + time.bar + ' 拍 ' + time.beat + ' ・ ' + pitchName(event.pitch) + ' ・ ' + handName[event.hand];
-    const grade = document.createElement('span');
-    grade.textContent = event.grade;
-    grade.dataset.grade = event.grade;
-    button.append(label, grade);
-    button.addEventListener('click', () => game.seek(Math.max(0, event.time - .6), performance.now()));
-    row.append(button);
-    fragment.prepend(row);
-  }
-  ui.log.prepend(fragment);
-  const total = stats.counts.MISS + stats.counts.WRONG;
-  ui['log-placeholder'].hidden = total !== 0;
-  text(ui['log-count'], total + ' 件');
 }
 
 ui.charts.addEventListener('change', () => loadChart(ui.charts.value));
@@ -323,43 +196,68 @@ window.addEventListener('drop', event => {
 });
 
 ui.play.addEventListener('click', togglePlay);
-ui.stop.addEventListener('click', () => game?.stop(performance.now()));
-ui.seek.addEventListener('input', () => game?.seek(Number(ui.seek.value), performance.now()));
+ui.restart.addEventListener('click', restart);
+ui.settings.addEventListener('beforetoggle', event => {
+  if (event.newState === 'open') ui.settings.style.top = ui.settings.previousElementSibling.getBoundingClientRect().bottom + 4 + 'px';
+});
 ui.speed.addEventListener('input', () => {
   requestedRate = Number(ui.speed.value) / 100;
-  const actual = video.snap(requestedRate);
-  game?.setRate(actual, performance.now());
-  updateRate(actual);
+  game?.setRate(requestedRate, performance.now());
+  text(ui['speed-value'], rateLabel(requestedRate));
 });
 for (const name of ['loop-enabled', 'loop-start', 'loop-end']) {
   ui[name].addEventListener('change', event => setLoop(event.currentTarget));
 }
+ui['retry-mistake-bar'].addEventListener('change', () => game?.setRetryMistakeBar(ui['retry-mistake-bar'].checked, performance.now()));
+ui['backward-chain'].addEventListener('change', () => {
+  if (ui['backward-chain'].checked && ui['loop-enabled'].checked) {
+    ui['loop-enabled'].checked = false;
+    setLoop();
+  }
+  game?.setBackwardChain(ui['backward-chain'].checked, performance.now());
+});
+ui['pass-rate'].addEventListener('change', () => game?.setPassRate(Number(ui['pass-rate'].value) / 100, performance.now()));
 ui['wait-mode'].addEventListener('change', () => game?.setWait(ui['wait-mode'].checked, performance.now()));
 document.querySelectorAll('input[name=hand]').forEach(button => button.addEventListener('change', () => {
   game?.setHand(button.value, performance.now());
   ui.accompany.disabled = button.value === 'both';
 }));
+ui['guide-sound'].addEventListener('change', () => {
+  audio.resume();
+  audio.guide = ui['guide-sound'].checked;
+});
 ui.accompany.addEventListener('change', () => {
   audio.resume();
   audio.accompany = ui.accompany.checked;
 });
 ui.synth.addEventListener('change', () => {
   audio.resume();
-  audio.enabled = ui.synth.checked;
-  if (!audio.enabled) audio.silencePiano();
+  audio.ownSound = ui.synth.checked;
+  if (!audio.ownSound) audio.silencePiano();
 });
 ui.metronome.addEventListener('change', () => {
   audio.resume();
   audio.metronome = ui.metronome.checked;
 });
 
-ui['octave-down'].addEventListener('click', () => changeOctave(-1));
-ui['octave-up'].addEventListener('click', () => changeOctave(1));
+ui['judge-offset'].addEventListener('input', () => setInputOffset(ui['judge-offset'].value, true));
+try {
+  setInputOffset(localStorage.getItem(offsetKey) ?? 0, false);
+} catch {
+  setInputOffset(0, false);
+}
+
 window.addEventListener('keydown', event => {
   if (event.defaultPrevented || event.ctrlKey || event.altKey || event.metaKey || editable(event.target)) return;
   const key = event.key;
+  // Plain R is a note key (F in the upper row), so restarting needs Shift.
+  if (event.shiftKey && key.toLowerCase() === 'r') {
+    event.preventDefault();
+    if (!event.repeat) restart();
+    return;
+  }
   if (key === ' ' || key === '[' || key === ']') {
-    if (key === ' ' && event.target instanceof Element && event.target.closest('button, a, input, summary')) return;
+    if (key === ' ' && event.target instanceof Element && event.target.closest('button, a, input')) return;
     event.preventDefault();
     if (event.repeat) return;
     if (key === ' ') togglePlay();
@@ -375,72 +273,31 @@ window.addEventListener('keydown', event => {
 // A control left focused after a pointer action would swallow Space and the note keys.
 window.addEventListener('pointerup', () => setTimeout(() => {
   const focused = document.activeElement;
-  if (!editable(focused) && focused?.closest('button, a, input, summary')) focused.blur();
+  if (!editable(focused) && focused?.closest('button, a, input')) focused.blur();
 }));
 for (const select of document.querySelectorAll('select')) select.addEventListener('change', () => select.blur());
 window.addEventListener('keyup', event => input.up('pc:' + event.code, event.timeStamp));
 
-ui['video-panel'].addEventListener('toggle', () => {
-  if (ui['video-panel'].open && !loadedVideoPanel) {
-    loadedVideoPanel = true;
-    if (videoLink?.videoId) video.load(videoLink.videoId, videoLink.offsetSec);
-  }
-});
-ui['video-form'].addEventListener('submit', event => {
-  event.preventDefault();
-  if (!game) return;
-  const url = ui['video-url'].value.trim();
-  const id = videoIdFrom(url);
-  if (url && !id) {
-    text(ui['video-status'], 'YouTube の動画 URL または動画 ID を入力してください。');
-    ui['video-status'].dataset.error = true;
-    return;
-  }
-  audio.resume();
-  videoLink = { videoId: id ?? '', offsetSec: Number(ui.offset.value) || 0 };
-  saveVideo();
-  loadedVideoPanel = true;
-  video.load(id, videoLink.offsetSec);
-  if (!id) {
-    game.setRate(requestedRate, performance.now());
-    updateRate(requestedRate);
-  }
-});
-ui.offset.addEventListener('change', () => applyOffset(ui.offset.valueAsNumber));
-for (const button of document.querySelectorAll('[data-offset]')) {
-  button.addEventListener('click', () => applyOffset((Number(ui.offset.value) || 0) + Number(button.dataset.offset)));
-}
-
 function frame(now) {
   if (game) {
     game.advance(now);
-    video.drive(game, now);
     audio.schedule(game, now);
     roll.draw(game, now);
-    const position = game.position(now);
-    const state = game.transport.state;
-    const active = state === 'playing' || state === 'waiting';
-    const time = locate(game.chart.bars, position);
-    const tempoIndex = lowerBound(game.chart.tempos, position + 1e-7, item => item.time) - 1;
-    const tempo = game.chart.tempos[Math.max(0, tempoIndex)]?.bpm;
-    const chordIndex = lowerBound(game.chart.chords, position + 1e-7, item => item.time) - 1;
-    const chord = game.chart.chords[chordIndex]?.symbol;
-    ui.chord.hidden = !chord;
-    if (chord) text(ui.chord, chord);
-    ui.feedback.hidden = now > feedbackUntil;
-    if (ui['transport-state'].dataset.state !== state) ui['transport-state'].dataset.state = state;
-    text(ui['transport-state'], stateNames[state]);
-    text(ui['measure-readout'], '小節 ' + time.bar + ' / 拍 ' + time.beat);
-    text(ui['track-detail'], [game.chart.composer, tempo ? Math.round(tempo) + ' BPM' : '',
-      game.chart.bars.length + ' 小節'].filter(Boolean).join(' · '));
+    const active = ['playing', 'waiting'].includes(game.transport.state);
     text(ui['play-label'], active ? '一時停止' : '再生');
     text(ui['play-icon'], active ? 'Ⅱ' : '▶');
-    text(ui.position, isoTime(position));
-    if (!ui.seek.matches(':active')) ui.seek.value = position;
-    updateScore();
+    if (game.backwardChain && game.chart.bars.length) {
+      const from = game.chart.bars[game.backwardStartIndex].number;
+      const to = game.chart.bars.at(-1).number;
+      text(ui['backward-label'], `後ろから ${from}–${to}`);
+    } else {
+      text(ui['backward-label'], '後ろから');
+    }
   }
   requestAnimationFrame(frame);
 }
 
+// The browser test seeks and reads the song position through this hook because the UI has no scrubber.
+window.pianoRhythm = { get game() { return game; } };
 requestAnimationFrame(frame);
 listCharts().then(loadChart).catch(error => libraryStatus(error.message, true));

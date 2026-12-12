@@ -1,4 +1,3 @@
-from base64 import b64decode, b64encode
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import mimetypes
@@ -16,9 +15,18 @@ HOST = "127.0.0.1"
 DEFAULT_PORT = 23741
 ROOT = Path(__file__).resolve().parent
 STATIC = ROOT / "static"
-LIBRARY = ROOT / "library"
+def default_library():
+    if override := os.environ.get("PIANO_RHYTHM_LIBRARY"):
+        return Path(override)
+    if os.access(ROOT, os.W_OK):
+        return ROOT / "library"
+    data = os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share"
+    return Path(data) / "piano-rhythm" / "library"
+
+
+LIBRARY = default_library()
 IMPORT_ID = re.compile(r"import-[a-f0-9]{64}")
-CHART_PATH = re.compile(r"/api/charts/([a-z0-9-]+)(/midi)?")
+CHART_PATH = re.compile(r"/api/charts/([a-z0-9-]+)")
 STATIC_PATH = re.compile(r"/static/([a-zA-Z0-9_-]+\.(?:css|mjs|png|svg|ico))")
 
 
@@ -28,8 +36,7 @@ class Library:
 
     def get(self, chart_id):
         if chart_id in PRESETS:
-            chart, midi = PRESETS[chart_id]
-            return {"chart": chart, "midiBase64": b64encode(midi).decode("ascii")}
+            return {"chart": PRESETS[chart_id]}
         if not IMPORT_ID.fullmatch(chart_id):
             return None
         try:
@@ -41,15 +48,15 @@ class Library:
         def metadata(chart, source):
             return dict({key: chart[key] for key in ("id", "title", "composer", "duration")}, source=source)
 
-        charts = [metadata(chart, "preset") for chart, _ in PRESETS.values()]
+        charts = [metadata(chart, "preset") for chart in PRESETS.values()]
         for path in sorted(self.path.glob("import-*.json"), key=lambda file: file.name):
             entry = self.get(path.stem)
             if entry:
                 charts.append(metadata(entry["chart"], "imported"))
         return charts
 
-    def store(self, chart, midi):
-        entry = {"chart": chart, "midiBase64": b64encode(midi).decode("ascii")}
+    def store(self, chart):
+        entry = {"chart": chart}
         self.path.mkdir(parents=True, exist_ok=True)
         target = self.path / (chart["id"] + ".json")
         with NamedTemporaryFile(dir=self.path, prefix=".import-", delete=False) as temp:
@@ -72,6 +79,9 @@ def json_bytes(data):
 
 
 class GameServer(ThreadingHTTPServer):
+    request_queue_size = 128
+    daemon_threads = True
+
     def __init__(self, port=DEFAULT_PORT, library=LIBRARY):
         self.library = Library(Path(library))
         super().__init__((HOST, port), GameHandler)
@@ -88,15 +98,13 @@ class GameHandler(BaseHTTPRequestHandler):
         self.request.settimeout(10)
         super().setup()
 
-    def respond(self, status, data, content_type, **headers):
+    def respond(self, status, data, content_type):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-cache")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
-        for key, value in headers.items():
-            self.send_header(key, value)
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(data)
@@ -122,13 +130,9 @@ class GameHandler(BaseHTTPRequestHandler):
         elif path == "/api/charts":
             self.json(200, {"charts": self.server.library.list()})
         elif match := CHART_PATH.fullmatch(path):
-            chart_id, midi = match.groups()
-            entry = self.server.library.get(chart_id)
+            entry = self.server.library.get(match.group(1))
             if entry is None:
                 self.error(404, "譜面が見つかりません。")
-            elif midi:
-                self.respond(200, b64decode(entry["midiBase64"]), "audio/midi",
-                             **{"Content-Disposition": f'attachment; filename="{chart_id}.mid"'})
             else:
                 self.json(200, entry["chart"])
         elif path == "/":
@@ -185,8 +189,7 @@ class GameHandler(BaseHTTPRequestHandler):
             if len(raw) != size:
                 self.error(400, "ファイルが途中で切れています。")
                 return
-            chart, midi = convert(name, raw)
-            self.json(200, self.server.library.store(chart, midi))
+            self.json(200, self.server.library.store(convert(name, raw)))
         except ValueError as error:
             message = str(error) if isinstance(error, ConversionError) else "送信内容を読み込めません。"
             self.error(400, message)
@@ -195,7 +198,7 @@ class GameHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             return
         except OSError:
-            self.error(503, "譜面をライブラリーに保存できません。")
+            self.error(503, "譜面をライブラリに保存できませんでした。")
 
 
 def listen(port, library=LIBRARY):

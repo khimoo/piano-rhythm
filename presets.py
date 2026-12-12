@@ -1,6 +1,6 @@
 from fractions import Fraction as F
 
-from converter import Bar, Meter, Note, Score, microseconds, score_chart, write_midi
+from converter import Bar, Meter, Note, Score, microseconds, score_chart
 
 
 HARMONY = {
@@ -35,13 +35,12 @@ def practice_score(chart_id, title, bpm, meter, progression, swung=False):
         for offset, pitch in zip(offsets, line):
             score.notes.append(Note(pitch, bar + offset, F(1, 3), 76, "R"))
     score.end = meter.length * len(progression)
-    chart = score_chart(score, chart_id, title)
-    return chart, write_midi(chart)
+    return score_chart(score, chart_id, title)
 
 
 PRESETS = dict(
-    (chart["id"], (chart, midi))
-    for chart, midi in [
+    (chart["id"], chart)
+    for chart in [
         practice_score("ii-v-i", "II–V–I｜ジャズ基礎", 88, Meter(),
                        ["Dm7", "G7", "Cmaj7", "A7", "Dm7", "G7", "Cmaj7", "Cmaj7"],
                        swung=True),

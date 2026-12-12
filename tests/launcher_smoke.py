@@ -1,4 +1,3 @@
-from base64 import b64decode
 from contextlib import contextmanager
 from hashlib import sha256
 from http.client import HTTPConnection
@@ -15,7 +14,7 @@ import time
 from urllib.parse import urlencode
 from uuid import uuid4
 
-from tests.fixtures import BASIC_TRACK, BASIC_XML, mxl, smf
+from tests.fixtures import BASIC_XML, chord, mscx, mscz, mxl
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -73,35 +72,54 @@ class ForeignServer(BaseHTTPRequestHandler):
         self.wfile.write(b'{"app":"foreign"}')
 
 
-def test_browser_order(port):
+def test_browser_launch(port):
     names = ["brave", "google-chrome-stable", "google-chrome", "xdg-open"]
     url = f"http://127.0.0.1:{port}"
     with TemporaryDirectory() as sandbox:
         binaries = Path(sandbox)
         (binaries / "python3").symlink_to(sys.executable)
         picked = binaries / "picked.json"
-        env = dict(os.environ, PATH=sandbox, PIANO_RHYTHM_TEST_BROWSER=str(picked))
+        profile = binaries / "state" / "piano-rhythm" / "browser-profile"
+        env = dict(os.environ, PATH=sandbox, PIANO_RHYTHM_TEST_BROWSER=str(picked),
+                   XDG_STATE_HOME=str(binaries / "state"), PIPEWIRE_LATENCY="999/48000")
         for name in names:
             executable = binaries / name
             executable.write_text(
                 f"#!{sys.executable}\n"
                 "import json, os, sys\n"
                 "with open(os.environ['PIANO_RHYTHM_TEST_BROWSER'], 'w') as log:\n"
-                "    json.dump(sys.argv, log)\n"
+                "    json.dump([sys.argv, os.environ.get('PIPEWIRE_LATENCY')], log)\n"
             )
             executable.chmod(0o700)
-        for name in names:
-            result = subprocess.run(["./piano-rhythm", "--port", str(port)], cwd=ROOT,
+
+        def launched(*options):
+            result = subprocess.run(["./piano-rhythm", "--port", str(port), *options], cwd=ROOT,
                                     env=env, capture_output=True, timeout=5)
             assert result.returncode == 0, result
             for _ in range(100):
                 if picked.exists() and picked.stat().st_size:
                     break
                 time.sleep(.01)
-            argv = json.loads(picked.read_bytes())
-            assert Path(argv[0]).name == name
-            assert argv[1:] == ([url] if name == "xdg-open" else ["--app=" + url])
+            record = json.loads(picked.read_bytes())
             picked.unlink()
+            return record
+
+        for latency, options in [("128/48000", []), ("256/48000", ["--latency", "256/48000"]),
+                                 ("999/48000", ["--latency", "default"])]:
+            argv, received = launched(*options)
+            assert argv[1:] == [f"--user-data-dir={profile}", "--password-store=basic", "--app=" + url], argv
+            assert received == latency, (options, received)
+        assert profile.is_dir()
+        print("Brave は専用プロファイルと PIPEWIRE_LATENCY=128/48000 で起動、--latency で変更・無効化")
+        rejected = subprocess.run(["./piano-rhythm", "--port", str(port), "--latency", "fast"], cwd=ROOT,
+                                  env=env, capture_output=True, timeout=5)
+        assert rejected.returncode == 2 and not picked.exists(), rejected
+        print("不正な --latency は終了コード 2")
+        for name in names:
+            argv, received = launched()
+            assert Path(argv[0]).name == name
+            assert argv[1:] == ([url] if name == "xdg-open" else [f"--user-data-dir={profile}", "--password-store=basic", "--app=" + url])
+            assert received == "128/48000"
             (binaries / name).unlink()
     print("Brave → Chrome Stable → Chrome → xdg-open の順に起動")
 
@@ -111,7 +129,7 @@ def main():
     nonce = uuid4().hex
     xml = BASIC_XML.replace(b"</score-partwise>", f"<!--{nonce}--></score-partwise>".encode())
     cases = [("sample.musicxml", xml), ("sample.mxl", mxl(xml)),
-             ("sample.mid", smf(b"\x00\xff\x01\x20" + nonce.encode() + BASIC_TRACK))]
+             ("sample.mscz", mscz(mscx([chord(60, 14)], title=nonce)))]
     created = []
     try:
         with launch(port) as first:
@@ -126,13 +144,12 @@ def main():
                 assert status == 200, payload
                 result = json.loads(payload)
                 assert result["chart"]["notes"]
-                assert b64decode(result["midiBase64"]).count(b"MTrk") == 2
                 print("POST /api/convert " + name + " が 200")
             second = subprocess.run(command(port), cwd=ROOT, capture_output=True, timeout=5)
             assert second.returncode == 0 and not second.stdout, second
             assert first.poll() is None and request(port, "/api/health")[0] == 200
             print("起動済みポートでの再起動は終了コード 0")
-            test_browser_order(port)
+            test_browser_launch(port)
         try:
             request(port, "/api/health")
         except ConnectionError:

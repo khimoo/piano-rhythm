@@ -1,5 +1,4 @@
 from io import BytesIO
-from struct import pack
 from zipfile import ZipFile
 
 
@@ -26,13 +25,46 @@ def mxl(score, container=True):
     return stream.getvalue()
 
 
-def smf(*tracks, division=480, format_type=None):
-    header = b"MThd" + pack(">IHHH", 6, format_type if format_type is not None else int(len(tracks) > 1),
-                           len(tracks), division)
-    return header + b"".join(b"MTrk" + pack(">I", len(track)) + track for track in tracks)
+def mscz(mscx, container=True, extra=None):
+    stream = BytesIO()
+    with ZipFile(stream, "w") as archive:
+        if container:
+            archive.writestr("META-INF/container.xml", '<container><rootfiles>'
+                             '<rootfile full-path="score.mscx"/></rootfiles></container>')
+        for name, data in (extra or {}).items():
+            archive.writestr(name, data)
+        archive.writestr("score.mscx", mscx)
+    return stream.getvalue()
 
 
-EOT = bytes.fromhex("00 ff 2f 00")
+def chord(pitch, tpc, kind="quarter", extra="", inside=""):
+    return (f"<Chord>{extra}<durationType>{kind}</durationType>"
+            f"<Note>{inside}<pitch>{pitch}</pitch><tpc>{tpc}</tpc></Note></Chord>")
+
+
+def rest(kind="quarter", extra=""):
+    return f"<Rest><durationType>{kind}</durationType>{extra}</Rest>"
+
+
+TIE_START = '<Spanner type="Tie"><Tie/><next><location><measures>1</measures></location></next></Spanner>'
+TIE_STOP = '<Spanner type="Tie"><prev><location><measures>-1</measures></location></prev></Spanner>'
+
+
+def mscx(*staves, version="4.20", title="ワルツ", composer="作曲者"):
+    def measure(content):
+        length, voices = content if isinstance(content, tuple) else (None, content)
+        voices = voices if isinstance(voices, list) else [voices]
+        attribute = f' len="{length}"' if length else ""
+        return f"<Measure{attribute}>" + "".join(f"<voice>{voice}</voice>" for voice in voices) + "</Measure>"
+
+    body = "".join(f'<Staff id="{i}">' + "".join(map(measure, measures)) + "</Staff>"
+                   for i, measures in enumerate(staves, 1))
+    return (f'<?xml version="1.0" encoding="UTF-8"?><museScore version="{version}"><Score>'
+            f'<Division>480</Division><metaTag name="composer">{composer}</metaTag>'
+            f'<metaTag name="workTitle">{title}</metaTag>'
+            f'<Part id="1"><Staff id="1"/><Staff id="2"/><trackName>Piano</trackName></Part>'
+            f"{body}</Score></museScore>").encode()
+
+
 BASIC_XML = xml("<attributes><divisions>4</divisions></attributes>" + note("C") + note("G", 3))
-BASIC_TRACK = bytes.fromhex("00 90 3c 50 83 60 80 3c 00") + EOT
-BASIC_MIDI = smf(BASIC_TRACK)
+BASIC_MSCZ = mscz(mscx([chord(60, 14)], [chord(55, 15)]))

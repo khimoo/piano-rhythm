@@ -21,6 +21,14 @@ export function editable(element) {
   return element instanceof Element && Boolean(element.closest(fields));
 }
 
+// Chrome stamps MIDI events in the performance.now() timebase when they arrive, before the next frame.
+export function midiTime(event, now = performance.now()) {
+  for (const stamp of [event.receivedTime, event.timeStamp]) {
+    if (Number.isFinite(stamp) && stamp > 0 && stamp <= now && now - stamp < 1000) return stamp;
+  }
+  return now;
+}
+
 export class Input {
   constructor({ press, release }) {
     this.press = press;
@@ -62,7 +70,7 @@ export class MidiInput {
     menu.addEventListener('change', () => this.select(menu.value));
     button.addEventListener('click', () => this.connect());
     if (!navigator.requestMIDIAccess) {
-      status.textContent = 'このブラウザーは Web MIDI 非対応です。PC キーと画面の鍵盤を使えます。';
+      status.textContent = 'このブラウザは Web MIDI に非対応です。PC キーか画面の鍵盤で弾けます。';
       button.disabled = true;
     }
   }
@@ -74,7 +82,7 @@ export class MidiInput {
       this.button.hidden = true;
       this.update();
     } catch {
-      this.status.textContent = 'MIDI が許可されていません。設定を見直すか、PC キーで弾けます。';
+      this.status.textContent = 'MIDI の使用が許可されていません。ブラウザの設定を見直すか、PC キーで弾いてください。';
       this.button.textContent = '再接続';
     }
   }
@@ -98,12 +106,13 @@ export class MidiInput {
     this.selected = id;
     if (!port) return;
     port.onmidimessage = event => {
+      const atMs = midiTime(event);
       const [status, pitch, velocity] = event.data;
       const command = status & 0xf0;
       if (pitch < 21 || pitch > 108 || event.data.length < 3) return;
       const source = 'midi:' + (status & 0xf) + ':' + pitch;
-      if (command === 0x90 && velocity) this.input.down(source, pitch, velocity, event.timeStamp);
-      else if (command === 0x80 || command === 0x90) this.input.up(source, event.timeStamp);
+      if (command === 0x90 && velocity) this.input.down(source, pitch, velocity, atMs);
+      else if (command === 0x80 || command === 0x90) this.input.up(source, atMs);
     };
   }
 }
