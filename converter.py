@@ -548,3 +548,15 @@ def read_musicxml(raw, *, compressed=False):
     except (ET.ParseError, zipfile.BadZipFile, ValueError, TypeError, KeyError,
             RuntimeError, ArithmeticError, OSError, zlib.error) as error:
         raise ConversionError("譜面の形式が不正か、ファイルが壊れています。") from error
+
+
+def exported_musicxml_content(raw):
+    try:
+        root = mxl_root(raw)
+    except (ET.ParseError, zipfile.BadZipFile, RuntimeError, OSError, zlib.error) as error:
+        raise ConversionError("MXL の形式が不正か、ファイルが壊れています。") from error
+    encoding = root.find("identification/encoding")
+    if encoding is not None:
+        for date in encoding.findall("encoding-date"):
+            encoding.remove(date)
+    return ET.tostring(root)

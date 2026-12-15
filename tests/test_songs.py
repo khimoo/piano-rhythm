@@ -61,9 +61,38 @@ class SongManifestTests(unittest.TestCase):
             self.assertEqual(result["version"], 2)
             self.assertEqual(len(result["measure_hashes"]), 4)
 
+    def test_failed_content_stays_failed_until_the_bytes_change(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            musescore = FixtureMuseScore()
+            songs = Songs(root, musescore)
+            original = (DATA / "fixture.mscz").read_bytes()
+            first = songs.import_file("fixture.mscz", original)
+            path = root / "fixture" / "score.mscz"
+            path.write_bytes(b"broken")
+            failed = songs.revision("fixture")
+            self.assertEqual(failed, {"revision": first["revision"], "error": "invalid score"})
+            musescore.export_mxl = lambda raw, revision: DATA / "fixture.mxl"
+            replacement = root / "replacement.mscz"
+            replacement.write_bytes(b"broken")
+            replacement.replace(path)
+            self.assertEqual(songs.revision("fixture"), failed)
+            path.write_bytes(original)
+            self.assertEqual(songs.revision("fixture"), {"revision": first["revision"]})
+
 
 @unittest.skipUnless(find_mscore(), "MuseScore layer requires PIANO_RHYTHM_MSCORE or mscore on PATH")
 class SongConversionTests(unittest.TestCase):
+    def test_importing_the_same_musicxml_twice_reuses_the_song(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = (DATA / "fixture-source.musicxml").read_bytes()
+            first = Songs(root / "songs", MuseScore(cache=root / "cache")).import_file("piece.musicxml", source)
+            songs = Songs(root / "songs", MuseScore(cache=root / "cache"))
+            self.assertEqual(songs.import_file("piece.musicxml", source), first)
+            changed = songs.import_file("piece.musicxml", insert_measure(source))
+            self.assertEqual(changed["chart"]["id"], "piece-2")
+
     def test_real_edit_changes_revision_rebases_bookmark_and_keeps_last_good(self):
         with TemporaryDirectory() as temp:
             root = Path(temp)

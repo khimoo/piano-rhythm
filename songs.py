@@ -10,7 +10,7 @@ from stat import S_ISREG
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from threading import Lock
 
-from converter import ConversionError, read_musicxml, score_chart
+from converter import ConversionError, exported_musicxml_content, read_musicxml, score_chart
 from musescore import MuseScore
 
 
@@ -237,6 +237,17 @@ class Songs:
             raise SongNotFound(slug)
         self.musescore.open(source)
 
+    def _exported_content(self, raw, revision):
+        return exported_musicxml_content(self.musescore.export_mxl(raw, revision).read_bytes())
+
+    def _same_import(self, existing, raw, musicxml):
+        try:
+            stored = existing.read_bytes()
+            return (stored == raw or (musicxml is not None and
+                    self._exported_content(stored, sha256(stored).hexdigest()) == musicxml))
+        except (ConversionError, OSError):
+            return False
+
     def import_file(self, name, raw):
         source = Path(name)
         suffix = source.suffix.lower()
@@ -263,6 +274,7 @@ class Songs:
             revision = sha256(raw).hexdigest()
             stamp = file_stamp(score.stat())
             good = self._render(stem, raw, revision)
+            musicxml = None
             index = 1
             while True:
                 slug = stem if index == 1 else f"{stem}-{index}"
@@ -275,7 +287,10 @@ class Songs:
                         state.stamp, state.observed_revision, state.error = stamp, revision, None
                         return self._entry(directory, state)
                     existing = directory / "score.mscz"
-                    if not directory.is_symlink() and existing.is_file() and existing.read_bytes() == raw:
-                        self._refresh(slug, existing, state)
-                        return self._entry(directory, state)
+                    if not directory.is_symlink() and existing.is_file():
+                        if suffix != ".mscz" and musicxml is None:
+                            musicxml = self._exported_content(raw, revision)
+                        if self._same_import(existing, raw, musicxml):
+                            self._refresh(slug, existing, state)
+                            return self._entry(directory, state)
                 index += 1

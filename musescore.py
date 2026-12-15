@@ -1,3 +1,4 @@
+from concurrent.futures import Future
 from functools import cache
 import os
 from pathlib import Path
@@ -6,8 +7,7 @@ import shutil
 import signal
 import subprocess
 from tempfile import TemporaryDirectory
-from threading import Lock
-from weakref import WeakValueDictionary
+from threading import Lock, Thread
 
 from converter import ConversionError
 
@@ -65,7 +65,7 @@ class MuseScore:
         cache_home = os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache"
         self.cache = cache if cache is not None else Path(cache_home) / "piano-rhythm" / "mxl"
         self._guard = Lock()
-        self._exports = WeakValueDictionary()
+        self._exports = {}
 
     def convert(self, source, target):
         run_headless(self.executable, "-o", str(target), str(source))
@@ -77,21 +77,33 @@ class MuseScore:
             release = version(self.executable)
         target = self.cache / f"{revision}-{release}.mxl"
         with self._guard:
-            lock = self._exports.setdefault(revision, Lock())
-        with lock:
-            if target.is_file():
-                return target
-            self.cache.mkdir(parents=True, exist_ok=True)
-            with TemporaryDirectory(dir=self.cache, prefix=".export-") as temp:
-                source = Path(temp) / "score.mscz"
-                source.write_bytes(raw)
-                output = Path(temp) / "score.mxl"
-                self.convert(source, output)
-                os.replace(output, target)
+            started = self._exports.get(revision)
+            if started is None:
+                self._exports[revision] = pending = Future()
+        if started is not None:
+            return started.result()
+        try:
+            if not target.is_file():
+                self.cache.mkdir(parents=True, exist_ok=True)
+                with TemporaryDirectory(dir=self.cache, prefix=".export-") as temp:
+                    source = Path(temp) / "score.mscz"
+                    source.write_bytes(raw)
+                    output = Path(temp) / "score.mxl"
+                    self.convert(source, output)
+                    os.replace(output, target)
+        except BaseException as error:
+            pending.set_exception(error)
+            raise
+        else:
+            pending.set_result(target)
             return target
+        finally:
+            with self._guard:
+                del self._exports[revision]
 
     def open(self, source):
         if not self.executable:
             raise ConversionError("MuseScore が見つかりません。PIANO_RHYTHM_MSCORE を確認してください。")
-        subprocess.Popen([self.executable, str(source.resolve())], stdin=subprocess.DEVNULL,
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        gui = subprocess.Popen([self.executable, str(source.resolve())], stdin=subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        Thread(target=gui.wait, daemon=True).start()

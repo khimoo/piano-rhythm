@@ -3,6 +3,7 @@ from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from converter import read_musicxml, score_chart
 from musescore import MuseScore, find_mscore
@@ -18,8 +19,10 @@ class MuseScoreTests(unittest.TestCase):
         revision = sha256(raw).hexdigest()
         with TemporaryDirectory() as temp:
             musescore = MuseScore(cache=Path(temp))
-            with ThreadPoolExecutor(3) as workers:
-                exports = list(workers.map(lambda _: musescore.export_mxl(raw, revision), range(3)))
+            with patch.object(musescore, "convert", wraps=musescore.convert) as convert:
+                with ThreadPoolExecutor(3) as workers:
+                    exports = list(workers.map(lambda _: musescore.export_mxl(raw, revision), range(3)))
+                self.assertEqual(convert.call_count, 1)
             self.assertEqual(len(set(exports)), 1)
             exported = exports[0]
             self.assertRegex(exported.name, rf"^{revision}-[\w.-]+\.mxl$")
