@@ -1,13 +1,49 @@
 from io import BytesIO
+from pathlib import Path
 import unittest
 from zipfile import ZipFile
 
-from converter import ConversionError, MAX_XML, convert
+from converter import ConversionError, MAX_XML, convert, read_musicxml
 from tests.fixtures import (BASIC_MSCZ, BASIC_XML, TIE_START, TIE_STOP, chord, mscx, mscz, mxl, note,
                             rest, xml)
 
 
 class XmlConversionTests(unittest.TestCase):
+    def test_musescore_export_has_written_addresses_and_passes(self):
+        path = Path(__file__).with_name("data") / "fixture.mxl"
+        score = read_musicxml(path.read_bytes(), compressed=True)
+        chart = convert(path.name, path.read_bytes())
+        self.assertEqual([(bar["measure"], bar["pass"]) for bar in chart["bars"]],
+                         [(0, 1), (1, 1), (2, 1), (1, 2), (3, 1)])
+        self.assertEqual([(note["pitch"], note["hand"]) for note in chart["notes"]],
+                         [(48, "L"), (72, "R"), (74, "R"), (76, "R"), (74, "R"), (77, "R")])
+        self.assertEqual(chart["chords"], [{"time": 0, "symbol": "C"}])
+        self.assertEqual(len(set(score.measure_hashes)), 4)
+        for fingerprint in score.measure_hashes:
+            self.assertRegex(fingerprint, r"^[a-f0-9]{16}$")
+
+    def test_fingerprints_ignore_number_and_include_all_parts_and_music(self):
+        def fingerprint(part1, part2, number="1"):
+            return read_musicxml(
+                f'<score-partwise><part><measure number="{number}">{part1}</measure></part>'
+                f'<part><measure>{part2}</measure></part></score-partwise>'.encode()
+            ).measure_hashes[0]
+
+        first = note("C")
+        second = note("A", 0, extra="<staff>3</staff>")
+        original = fingerprint(first, second)
+        self.assertEqual(fingerprint(first, second, "X12"), original)
+        for edit in [
+            note("B", 0, extra="<staff>3</staff>"),
+            note("A", 0, 3, extra="<staff>3</staff>"),
+            note("A", 0, extra="<staff>4</staff>"),
+            '<forward><duration>1</duration></forward>' + second,
+            '<harmony><root><root-step>C</root-step></root><kind>minor</kind></harmony>' + second,
+            '<attributes><time><beats>3</beats><beat-type>4</beat-type></time></attributes>' + second,
+        ]:
+            with self.subTest(edit=edit):
+                self.assertNotEqual(fingerprint(first, edit), original)
+
     def test_voices_ties_pickup_tempo_meter_and_harmony(self):
         score = xml(
             '<attributes><divisions>4</divisions><staves>2</staves></attributes>'
@@ -41,8 +77,8 @@ class XmlConversionTests(unittest.TestCase):
         self.assertEqual(chart["chords"], [{"time": 0, "symbol": "D♭m7/F"}])
         self.assertEqual(chart["tempos"], [{"time": 0, "bpm": 60}, {"time": 1, "bpm": 120}])
         self.assertEqual(chart["bars"], [
-            {"number": 0, "start": 0, "end": 1, "num": 4, "den": 4, "beats": [0]},
-            {"number": 2, "start": 1, "end": 1.75, "num": 3, "den": 8, "beats": [1, 1.25, 1.5]},
+            {"number": 0, "start": 0, "end": 1, "num": 4, "den": 4, "beats": [0], "measure": 0, "pass": 1},
+            {"number": 2, "start": 1, "end": 1.75, "num": 3, "den": 8, "beats": [1, 1.25, 1.5], "measure": 1, "pass": 1},
         ])
         self.assertTrue(chart["warnings"])
 
@@ -134,9 +170,9 @@ class MsczConversionTests(unittest.TestCase):
         ])
         self.assertEqual([n["pitch"] for n in chart["notes"]], [63, 48, 65, 66, 75, 76])
         self.assertEqual(chart["bars"], [
-            {"number": 0, "start": 0, "end": .5, "num": 3, "den": 4, "beats": [0]},
-            {"number": 1, "start": .5, "end": 2, "num": 3, "den": 4, "beats": [.5, 1, 1.5]},
-            {"number": 2, "start": 2, "end": 3.5, "num": 3, "den": 4, "beats": [2, 2.5, 3]},
+            {"number": 0, "start": 0, "end": .5, "num": 3, "den": 4, "beats": [0], "measure": 0, "pass": 1},
+            {"number": 1, "start": .5, "end": 2, "num": 3, "den": 4, "beats": [.5, 1, 1.5], "measure": 1, "pass": 1},
+            {"number": 2, "start": 2, "end": 3.5, "num": 3, "den": 4, "beats": [2, 2.5, 3], "measure": 2, "pass": 1},
         ])
         self.assertEqual(chart["tempos"], [{"time": 0, "bpm": 120}])
         self.assertEqual(chart["chords"], [{"time": .5, "symbol": "Dm7"}])

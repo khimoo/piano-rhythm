@@ -1,16 +1,19 @@
 """Chart v1 is the shared wire format.
 
 Notes are sorted by (start, pitch), with pitch, name (spelled as in the score,
-such as E♭4), start, duration, velocity (1–127), and hand (R or L). Bars have number, start, end, beats, num, and den. Chords
-have time and symbol. Tempos have time and bpm. All times are in seconds.
+such as E♭4), start, duration, velocity (1–127), and hand (R or L).
+Bars have number, start, end, beats, num, den, measure, and pass.
+Chords have time and symbol. Tempos have time and bpm. All times are in seconds.
 Metadata includes version, id, title, composer, duration, and warnings.
 """
 
 from bisect import bisect_right
+from collections import Counter
 from dataclasses import dataclass, field
 from fractions import Fraction
 from hashlib import sha256
 from io import BytesIO
+import json
 from pathlib import Path
 import math
 import re
@@ -84,6 +87,8 @@ class Bar:
     end: Fraction
     meter: Meter
     beat_count: int | None = None
+    measure: int | None = None
+    pass_number: int = 1
 
 
 @dataclass
@@ -96,6 +101,7 @@ class Score:
     title: str = ""
     composer: str = ""
     end: Fraction = Fraction(0)
+    measure_hashes: tuple = ()
 
 
 class TempoMap:
@@ -126,7 +132,7 @@ def score_chart(score, chart_id, fallback_title):
                           duration=end - start, velocity=note.velocity, hand=note.hand))
     notes.sort(key=lambda note: (note["start"], note["pitch"]))
     bars = []
-    for bar in score.bars:
+    for index, bar in enumerate(score.bars):
         if bar.beat_count is None:
             count = min(bar.meter.num, math.ceil((bar.end - bar.start) / bar.meter.beat))
         else:
@@ -134,7 +140,9 @@ def score_chart(score, chart_id, fallback_title):
         beat_positions = (bar.start + i * bar.meter.beat for i in range(count))
         bars.append(dict(number=bar.number, start=clock.to_seconds(bar.start),
                          end=clock.to_seconds(bar.end), num=bar.meter.num, den=bar.meter.den,
-                         beats=[clock.to_seconds(pos) for pos in beat_positions]))
+                         beats=[clock.to_seconds(pos) for pos in beat_positions],
+                         measure=index if bar.measure is None else bar.measure,
+                         **{"pass": bar.pass_number}))
     return dict(
         version=1, id=chart_id, title=(score.title or fallback_title)[:250],
         composer=score.composer[:250], duration=clock.to_seconds(score.end),
@@ -295,8 +303,18 @@ class Measure:
     length: Fraction = Fraction(0)
     notes: list = field(default_factory=list)
     tempos: dict = field(default_factory=dict)
-    chords: dict = field(default_factory=dict)
+    chords: list = field(default_factory=list)
     barlines: list = field(default_factory=list)
+    written_notes: list = field(default_factory=list)
+
+
+def measure_hash(row):
+    parts = [
+        (part.meter.num, part.meter.den, sorted(part.written_notes),
+         sorted((str(position), symbol) for position, symbol in part.chords))
+        for part in row
+    ]
+    return sha256(json.dumps(parts, separators=(",", ":")).encode()).hexdigest()[:16]
 
 
 def read_part(part, warnings):
@@ -338,7 +356,7 @@ def read_part(part, warnings):
                 if event.tag == "harmony":
                     symbol = chord_symbol(event)
                     if symbol:
-                        measure.chords[position] = symbol
+                        measure.chords.append((position, symbol))
                     continue
                 sound = event if event.tag == "sound" else event.find("sound")
                 words = " ".join(text.text or "" for text in event.findall("direction-type/words"))
@@ -353,28 +371,34 @@ def read_part(part, warnings):
                 if bpm is not None:
                     measure.tempos[position] = bpm
                 continue
-            if event.tag != "note" or event.find("grace") is not None:
+            if event.tag != "note":
                 continue
-            if event.get("print-object") == "no" and event.find("cue") is not None:
-                continue
+            grace = event.find("grace") is not None
+            hidden_cue = event.get("print-object") == "no" and event.find("cue") is not None
             length = Fraction(event.findtext("duration", "0")) / divisions
-            if length <= 0:
+            if length <= 0 and not grace:
                 continue
-            if event.find("chord") is None:
+            if not grace and not hidden_cue and event.find("chord") is None:
                 onset = cursor
                 cursor += length
-            measure.length = max(measure.length, cursor, onset + length)
+            if not grace and not hidden_cue:
+                measure.length = max(measure.length, cursor, onset + length)
             pitch = event.find("pitch")
             if pitch is None:
-                if event.find("unpitched") is not None:
+                if not grace and not hidden_cue and event.find("unpitched") is not None:
                     warnings.add("音高のない打楽器は省略しました。")
                 continue
             staff = int(event.findtext("staff", "1"))
-            multi_staff |= staff > 1
             step = pitch.findtext("step")
             alter = Fraction(pitch.findtext("alter", "0"))
+            written_pitch = 12 * (int(pitch.findtext("octave")) + 1) + PITCH_CLASSES[step] + alter
+            written_start = cursor if grace or hidden_cue else onset
+            measure.written_notes.append((str(written_pitch), str(written_start), str(length), staff))
+            if grace or hidden_cue:
+                continue
+            multi_staff |= staff > 1
             transposition = transpositions.get(staff, transpositions[0])
-            key = round(12 * (int(pitch.findtext("octave")) + 1) + PITCH_CLASSES[step] + alter + transposition)
+            key = round(written_pitch + transposition)
             if not 21 <= key <= 108:
                 warnings.add("88 鍵の範囲外の音符は省略しました。")
                 continue
@@ -451,6 +475,7 @@ def parse_xml(root):
     parts = [read_part(part, score.warnings) for part in part_nodes]
     rows = [[part[i] for part, _ in parts if i < len(part)]
             for i in range(max((len(part) for part, _ in parts), default=0))]
+    score.measure_hashes = tuple(map(measure_hash, rows))
     single_parts = [i for i, (part, multi) in enumerate(parts) if not multi and
                     any(measure.notes for measure in part)]
     part_hands = {}
@@ -479,6 +504,7 @@ def parse_xml(root):
     positions = Fraction(0)
     previous = -1
     ties = {}
+    passes = Counter()
     fallback_number = 1
     for i in order:
         first = rows[i][0]
@@ -497,10 +523,12 @@ def parse_xml(root):
         elif not score.bars and length < nominal:
             number = 0
         fallback_number = number + 1
-        score.bars.append(Bar(number, positions, positions + length, first.meter))
+        passes[i] += 1
+        score.bars.append(Bar(number, positions, positions + length, first.meter,
+                              measure=i, pass_number=passes[i]))
         score.tempos.update({positions + pos: bpm for pos, bpm in row_tempos[i].items()})
         for measure in reversed(rows[i]):
-            score.chords.update({positions + pos: symbol for pos, symbol in measure.chords.items()})
+            score.chords.update({positions + pos: symbol for pos, symbol in measure.chords})
         for part_index, (part, multi_staff) in enumerate(parts):
             if i >= len(part):
                 continue
@@ -724,6 +752,18 @@ def parse_mscx(root):
     return score
 
 
+def read_musicxml(raw, *, compressed=False):
+    try:
+        root = (archive_root(raw, "MXL", (".xml", ".musicxml"), ("score-partwise", "score-timewise"))
+                if compressed else xml_root(raw))
+        return parse_xml(root)
+    except ConversionError:
+        raise
+    except (ET.ParseError, zipfile.BadZipFile, ValueError, TypeError, KeyError,
+            RuntimeError, ArithmeticError, OSError, zlib.error) as error:
+        raise ConversionError("譜面の形式が不正か、ファイルが壊れています。") from error
+
+
 def convert(name, raw):
     path = Path(name)
     suffix = path.suffix.lower()
@@ -736,10 +776,8 @@ def convert(name, raw):
     try:
         if suffix == ".mscz":
             score = parse_mscx(archive_root(raw, "MSCZ", (".mscx",), ("museScore",), required_child="Score"))
-        elif suffix == ".mxl":
-            score = parse_xml(archive_root(raw, "MXL", (".xml", ".musicxml"), ("score-partwise", "score-timewise")))
         else:
-            score = parse_xml(xml_root(raw))
+            score = read_musicxml(raw, compressed=suffix == ".mxl")
         return score_chart(score, "import-" + sha256(raw).hexdigest(), path.stem or "読み込んだ譜面")
     except ConversionError:
         raise
