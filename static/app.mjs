@@ -16,11 +16,14 @@ const ui = Object.fromEntries([
   'charts', 'library-status', 'import-button', 'file-input', 'restart', 'play', 'play-icon', 'play-label',
   'speed', 'speed-value', 'loop-enabled', 'loop-start', 'loop-end', 'retry-mistake-bar', 'backward-chain',
   'backward-label', 'pass-rate', 'wait-mode', 'guide-sound', 'accompany', 'synth', 'metronome',
-  'judge-offset', 'judge-offset-value', 'settings',
+  'judge-offset', 'judge-offset-value', 'settings', 'open-song', 'bookmarks', 'bookmark-save', 'bookmark-delete',
 ].map(id => [id, $(id)]));
 
 let game;
 let chartRequest = 0;
+let importRequest = 0;
+let pollTimer;
+let song;
 let octave = 0;
 let requestedRate = 1;
 let inputOffsetMs = 0;
@@ -65,63 +68,194 @@ function libraryStatus(status, error = false) {
   ui['library-status'].dataset.error = error;
 }
 
-async function listCharts(selected) {
-  const { charts } = await request('/api/charts');
-  const groups = [['preset', '練習曲'], ['imported', '読み込んだ譜面']];
+const songKey = slug => 'song:' + slug;
+const songPath = id => id.startsWith('song:') ? '/api/songs/' + encodeURIComponent(id.slice(5)) : '';
+
+function listCharts(charts, selected) {
+  const groups = [['preset', '練習曲'], ['song', '曲']];
   ui.charts.replaceChildren(...groups.flatMap(([source, label]) => {
     const entries = charts.filter(chart => chart.source === source);
     if (!entries.length) return [];
     const group = document.createElement('optgroup');
     group.label = label;
-    for (const chart of entries) group.append(new Option(chart.title, chart.id));
+    for (const chart of entries) {
+      group.append(new Option(chart.title, source === 'song' ? songKey(chart.id) : chart.id));
+    }
     return [group];
   }));
-  if (selected) ui.charts.value = selected;
+  if (selected && [...ui.charts.options].some(option => option.value === selected)) ui.charts.value = selected;
   return ui.charts.value;
 }
 
-async function loadChart(id) {
+function chartStatus(error) {
+  libraryStatus(error || game?.chart.warnings.join(' ') || '', Boolean(error));
+}
+
+async function loadChart(id, imported) {
   const serial = ++chartRequest;
+  const path = songPath(id);
+  clearTimeout(pollTimer);
+  song = undefined;
+  showBookmarks();
+  ui['open-song'].disabled = !path;
   try {
-    const chart = await request('/api/charts/' + encodeURIComponent(id));
-    if (serial === chartRequest) installChart(chart);
+    const entry = path ? imported ?? await request(path) : { chart: await request('/api/charts/' + encodeURIComponent(id)) };
+    if (serial !== chartRequest) return;
+    if (path) installSong(path, entry);
+    else installChart(entry.chart);
   } catch (error) {
-    if (serial === chartRequest) libraryStatus(error.message, true);
+    if (serial === chartRequest) chartStatus(error.message);
+  } finally {
+    if (path && serial === chartRequest) pollTimer = setTimeout(() => pollSong(path, serial), 1000);
+  }
+}
+
+async function pollSong(path, serial) {
+  try {
+    const current = await request(path + '/revision');
+    if (serial !== chartRequest) return;
+    if (current.revision !== song?.revision) {
+      const entry = await request(path);
+      if (serial === chartRequest) installSong(path, entry, Boolean(song));
+    } else if (current.error !== song.error) {
+      song.error = current.error;
+      chartStatus(current.error);
+    }
+  } catch (error) {
+    if (serial === chartRequest) {
+      if (song) song.error = error.message;
+      chartStatus(error.message);
+    }
+  } finally {
+    if (serial === chartRequest) pollTimer = setTimeout(() => pollSong(path, serial), 1000);
   }
 }
 
 async function importFile(file) {
   if (!file) return;
+  const serial = ++importRequest;
+  const selection = chartRequest;
   libraryStatus('譜面を変換中…');
   try {
-    const { chart } = await request('/api/convert?name=' + encodeURIComponent(file.name),
+    const entry = await request('/api/songs?name=' + encodeURIComponent(file.name),
       { method: 'POST', body: file, headers: { 'Content-Type': 'application/octet-stream' } });
-    chartRequest++;
-    installChart(chart);
-    await listCharts(chart.id);
+    const { charts } = await request('/api/charts');
+    if (serial !== importRequest) return;
+    if (selection === chartRequest) {
+      const selected = listCharts(charts, songKey(entry.chart.id));
+      await loadChart(selected, entry);
+    } else {
+      listCharts(charts, ui.charts.value);
+    }
   } catch (error) {
-    libraryStatus(error.message, true);
+    if (serial === importRequest && selection === chartRequest) libraryStatus(error.message, true);
   }
 }
 
-function installChart(chart) {
+const anchorFor = bar => ({ measure: bar.measure, pass: bar.pass });
+const sameAnchor = (a, b) => a.measure === b.measure && a.pass === b.pass;
+
+function anchorIndex(bars, anchor) {
+  const exact = bars.findIndex(bar => sameAnchor(bar, anchor));
+  if (exact !== -1) return exact;
+  const same = bars.findIndex(bar => bar.measure === anchor.measure);
+  if (same !== -1) return same;
+  let nearest = -1;
+  for (const [index, bar] of bars.entries()) {
+    if (bar.measure > anchor.measure && (nearest === -1 || bar.measure < bars[nearest].measure)) nearest = index;
+  }
+  return nearest === -1 ? bars.length - 1 : nearest;
+}
+
+function loopAnchors() {
+  const bars = game.chart.bars;
+  return { a: anchorFor(bars[ui['loop-start'].selectedIndex]), b: anchorFor(bars[ui['loop-end'].selectedIndex]) };
+}
+
+function setLoopAnchors(range) {
+  const a = anchorIndex(game.chart.bars, range.a);
+  const b = anchorIndex(game.chart.bars, range.b);
+  ui['loop-start'].selectedIndex = Math.min(a, b);
+  ui['loop-end'].selectedIndex = Math.max(a, b);
+}
+
+const bookmarkIndex = () => ui.bookmarks.selectedIndex - 1;
+
+function updateBookmarkControls() {
+  const available = Boolean(song && !song.saving);
+  ui.bookmarks.disabled = !available || !song.bookmarks.length;
+  ui['bookmark-save'].disabled = !available || !ui['loop-enabled'].checked;
+  ui['bookmark-delete'].disabled = !available || bookmarkIndex() < 0;
+}
+
+function showBookmarks(index = -1) {
+  ui.bookmarks.replaceChildren(new Option('ブックマーク', ''),
+    ...(song?.bookmarks ?? []).map((item, i) => new Option(item.name, i)));
+  ui.bookmarks.selectedIndex = index + 1;
+  updateBookmarkControls();
+}
+
+async function storeBookmarks(bookmarks, index) {
+  const active = song;
+  active.saving = true;
+  updateBookmarkControls();
+  try {
+    const result = await request(active.path + '/bookmarks', {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ revision: active.revision, bookmarks }),
+    });
+    if (song === active) {
+      song.bookmarks = result.bookmarks;
+      showBookmarks(index);
+      chartStatus(result.error);
+    }
+  } catch (error) {
+    if (song === active) libraryStatus(error.message, true);
+  } finally {
+    active.saving = false;
+    updateBookmarkControls();
+  }
+}
+
+function installSong(path, entry, reload = false) {
+  const now = performance.now();
+  const selected = bookmarkIndex();
+  const selectedBookmark = reload ? song.bookmarks[selected] : undefined;
+  const bookmark = selectedBookmark && entry.bookmarks[selected]?.name === selectedBookmark.name
+    ? entry.bookmarks[selected] : undefined;
+  const resume = reload ? { position: game.position(now), state: game.transport.state, range: bookmark ?? loopAnchors() } : null;
+  song = { path, revision: entry.revision, bookmarks: entry.bookmarks, error: entry.error, saving: false };
+  if (ui.charts.selectedOptions[0]) text(ui.charts.selectedOptions[0], entry.chart.title);
+  installChart(entry.chart, resume, now);
+  chartStatus(entry.error);
+  showBookmarks(bookmark ? selected : -1);
+}
+
+function installChart(chart, resume, now = performance.now()) {
   input.clear();
-  game = new Practice(chart, performance.now());
-  game.setRate(requestedRate, performance.now());
-  game.setWait(ui['wait-mode'].checked, performance.now());
-  game.setRetryMistakeBar(ui['retry-mistake-bar'].checked, performance.now());
-  game.setPassRate(Number(ui['pass-rate'].value) / 100, performance.now());
+  game = new Practice(chart, now);
+  game.setRate(requestedRate, now);
+  game.setWait(ui['wait-mode'].checked, now);
+  game.setRetryMistakeBar(ui['retry-mistake-bar'].checked, now);
+  game.setPassRate(Number(ui['pass-rate'].value) / 100, now);
   game.judge.hand = document.querySelector('input[name=hand]:checked').value;
   game.inputOffsetMs = inputOffsetMs;
   roll.setChart(chart);
-  libraryStatus(chart.warnings.join(' '));
+  chartStatus();
   for (const name of ['loop-start', 'loop-end']) {
     ui[name].replaceChildren(...chart.bars.map((bar, index) => new Option(String(bar.number), index)));
   }
   ui['loop-start'].selectedIndex = 0;
   ui['loop-end'].selectedIndex = chart.bars.length - 1;
+  if (resume) setLoopAnchors(resume.range);
   setLoop();
-  if (ui['backward-chain'].checked) game.setBackwardChain(true, performance.now());
+  if (ui['backward-chain'].checked) game.setBackwardChain(true, now);
+  if (resume) {
+    game.seek(Math.max(-PREROLL, resume.position), now);
+    const state = resume.position >= chart.duration ? 'paused' : resume.state;
+    game.transport.move(state === 'waiting' ? 'playing' : state, now);
+    game.advance(now);
+  }
 }
 
 function setLoop(changed) {
@@ -174,6 +308,37 @@ function changeOctave(amount) {
 }
 
 ui.charts.addEventListener('change', () => loadChart(ui.charts.value));
+ui['open-song'].addEventListener('click', async () => {
+  const serial = chartRequest;
+  try {
+    await request(songPath(ui.charts.value) + '/open', { method: 'POST' });
+  } catch (error) {
+    if (serial === chartRequest) libraryStatus(error.message, true);
+  }
+});
+ui.bookmarks.addEventListener('change', () => {
+  const item = song.bookmarks[bookmarkIndex()];
+  if (item) {
+    setLoopAnchors(item);
+    ui['loop-enabled'].checked = true;
+    setLoop();
+  }
+  updateBookmarkControls();
+});
+ui['bookmark-save'].addEventListener('click', () => {
+  const range = loopAnchors();
+  const bookmarks = song.bookmarks;
+  const index = bookmarks.findIndex(item => sameAnchor(item.a, range.a) && sameAnchor(item.b, range.b));
+  const a = ui['loop-start'].selectedOptions[0].textContent;
+  const b = ui['loop-end'].selectedOptions[0].textContent;
+  const name = a === b ? `小節 ${a}` : `小節 ${a}–${b}`;
+  if (index < 0) storeBookmarks([...bookmarks, { name, ...range }], bookmarks.length);
+  else storeBookmarks(bookmarks, index);
+});
+ui['bookmark-delete'].addEventListener('click', () => {
+  const index = bookmarkIndex();
+  storeBookmarks(song.bookmarks.filter((_, i) => i !== index), -1);
+});
 ui['import-button'].addEventListener('click', () => ui['file-input'].click());
 ui['file-input'].addEventListener('change', () => {
   importFile(ui['file-input'].files[0]);
@@ -206,13 +371,18 @@ ui.speed.addEventListener('input', () => {
   text(ui['speed-value'], rateLabel(requestedRate));
 });
 for (const name of ['loop-enabled', 'loop-start', 'loop-end']) {
-  ui[name].addEventListener('change', event => setLoop(event.currentTarget));
+  ui[name].addEventListener('change', event => {
+    if (name !== 'loop-enabled') ui.bookmarks.selectedIndex = 0;
+    setLoop(event.currentTarget);
+    updateBookmarkControls();
+  });
 }
 ui['retry-mistake-bar'].addEventListener('change', () => game?.setRetryMistakeBar(ui['retry-mistake-bar'].checked, performance.now()));
 ui['backward-chain'].addEventListener('change', () => {
   if (ui['backward-chain'].checked && ui['loop-enabled'].checked) {
     ui['loop-enabled'].checked = false;
     setLoop();
+    updateBookmarkControls();
   }
   game?.setBackwardChain(ui['backward-chain'].checked, performance.now());
 });
@@ -300,4 +470,5 @@ function frame(now) {
 // The browser test seeks and reads the song position through this hook because the UI has no scrubber.
 window.pianoRhythm = { get game() { return game; } };
 requestAnimationFrame(frame);
-listCharts().then(loadChart).catch(error => libraryStatus(error.message, true));
+request('/api/charts').then(({ charts }) => loadChart(listCharts(charts)))
+  .catch(error => libraryStatus(error.message, true));

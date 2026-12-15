@@ -13,6 +13,7 @@
   <header class="bar" aria-label="操作">
     <select id="charts" aria-label="曲"><option>読み込み中…</option></select>
     <button id="import-button" class="drop-zone" type="button" title="MuseScore の譜面（.mscz / .mxl / .musicxml）を開く。画面にドロップしても読み込めます">＋ 開く</button>
+    <button id="open-song" type="button" disabled>MuseScore で開く</button>
     <input id="file-input" type="file" accept=".mscz,.mxl,.musicxml" hidden>
     <p id="library-status" role="status"></p>
     <button id="restart" class="restart" type="button" title="最初から（Shift+R）" aria-label="最初から">⏮</button>
@@ -56,6 +57,11 @@
       <select id="loop-start" aria-label="A 開始小節"></select>
       <span aria-hidden="true">–</span>
       <select id="loop-end" aria-label="B 終了小節"></select>
+    </div>
+    <div class="bookmarks">
+      <select id="bookmarks" aria-label="ブックマーク" disabled><option>ブックマーク</option></select>
+      <button id="bookmark-save" type="button" disabled>保存</button>
+      <button id="bookmark-delete" type="button" disabled>削除</button>
     </div>
     <div class="judge-offset" title="＋で早めに押した扱い、−で遅めに押した扱いとして判定を補正します">
       <label for="judge-offset">判定オフセット</label>

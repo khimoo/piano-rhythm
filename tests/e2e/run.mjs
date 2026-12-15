@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -13,7 +12,9 @@ const screenshot = resolve(process.argv[2] || join(tmpdir(), 'piano-rhythm-play.
 const profile = await mkdtemp(join(tmpdir(), 'piano-rhythm-chrome-'));
 const children = [];
 const errors = [];
-const imported = new Set();
+const sandbox = await mkdtemp(join(tmpdir(), 'piano-rhythm-e2e-'));
+const songs = join(sandbox, 'songs');
+const fixture = name => new URL('tests/data/' + name, root);
 let socket;
 
 async function until(check, label, time = 5000) {
@@ -38,8 +39,8 @@ async function freePort() {
   return port;
 }
 
-function launch(command, args) {
-  const proc = spawn(command, args, { cwd: root, detached: true, stdio: ['ignore', 'ignore', 'pipe'] });
+function launch(command, args, env = process.env) {
+  const proc = spawn(command, args, { cwd: root, env, detached: true, stdio: ['ignore', 'ignore', 'pipe'] });
   const record = { proc, error: '', done: false };
   proc.stderr.on('data', chunk => { record.error = (record.error + chunk).slice(-8000); });
   proc.on('error', error => { record.error += error.message; });
@@ -109,7 +110,8 @@ let success = false;
 try {
   const port = await freePort();
   const url = 'http://127.0.0.1:' + port;
-  launch('./piano-rhythm', ['--no-browser', '--port', String(port)]);
+  launch('./piano-rhythm', ['--no-browser', '--port', String(port)],
+    { ...process.env, PIANO_RHYTHM_SONGS: songs, XDG_CACHE_HOME: join(sandbox, 'cache') });
   await until(async () => (await fetch(url + '/api/health')).ok, 'サーバー起動');
   launch(process.env.CHROME || 'google-chrome-stable', [
     '--headless=new', '--user-data-dir=' + profile, '--remote-debugging-port=0',
@@ -188,9 +190,10 @@ try {
       assert.equal(await run(`byId('${id}')`), null, id);
     }
     assert.deepEqual(await run("[...document.querySelectorAll('.bar button:not([hidden]), .bar select:not([hidden]), .bar input:not([hidden])')].map(el => el.id || el.value)"),
-      ['charts', 'import-button', 'restart', 'play', 'speed', 'both', 'R', 'L', 'wait-mode', 'retry-mistake-bar', 'backward-chain', 'pass-rate', 'midi-connect', 'settings-button']);
+      ['charts', 'import-button', 'open-song', 'restart', 'play', 'speed', 'both', 'R', 'L', 'wait-mode', 'retry-mistake-bar', 'backward-chain', 'pass-rate', 'midi-connect', 'settings-button']);
     assert.equal(await run("byId('speed-value').textContent"), '1.00x');
     assert.equal(await run("byId('file-input').accept"), '.mscz,.mxl,.musicxml');
+    assert.equal(await run("byId('open-song').disabled && byId('bookmarks').disabled && byId('bookmark-save').disabled"), true);
     assert.equal(await run("byId('download')"), null);
   });
 
@@ -229,7 +232,7 @@ try {
     await waitFor("byId('settings').matches(':popover-open')");
     assert.equal(await run("byId('settings').getBoundingClientRect().top >= document.querySelector('.bar').getBoundingClientRect().bottom"), true);
     assert.deepEqual(await run("[...byId('settings').querySelectorAll('input, select')].map(el => el.id || el.value)"),
-      ['guide-sound', 'synth', 'accompany', 'metronome', 'loop-enabled', 'loop-start', 'loop-end', 'judge-offset']);
+      ['guide-sound', 'synth', 'accompany', 'metronome', 'loop-enabled', 'loop-start', 'loop-end', 'bookmarks', 'judge-offset']);
     assert.deepEqual(await run("[byId('judge-offset').min, byId('judge-offset').max]"), ['-100', '100']);
     await keyboard('Escape', 'Escape');
     await waitFor("!byId('settings').matches(':popover-open')");
@@ -364,37 +367,67 @@ try {
     await run("set('speed', 100)");
   });
 
-  await verify('譜面のドロップとタイトルの安全な表示', async () => {
-    const token = randomUUID();
-    const title = '<img src=x> ' + token;
-    const xml = '<score-partwise><movement-title>&lt;img src=x&gt; ' + token +
-      '</movement-title><part id="1"><measure number="1"><note><pitch><step>C</step><octave>3</octave></pitch><duration>1</duration></note></measure></part></score-partwise>';
-    const id = 'import-' + createHash('sha256').update(xml).digest('hex');
-    imported.add(id);
-    await run(`(() => { const data = new DataTransfer(); data.items.add(new File([${JSON.stringify(xml)}], 'drop.musicxml'));
-      dispatchEvent(new DragEvent('drop', { dataTransfer: data, cancelable: true, bubbles: true })); })()`);
-    await waitFor("byId('charts').value === " + JSON.stringify(id));
-    assert.equal(await run("byId('charts').selectedOptions[0].textContent"), title);
+  const drop = (name, bytes) => run(`(() => { const data = new DataTransfer();
+    const bytes = Uint8Array.from(atob(${JSON.stringify(bytes.toString('base64'))}), ch => ch.charCodeAt(0));
+    data.items.add(new File([bytes], ${JSON.stringify(name)}));
+    dispatchEvent(new DragEvent('drop', { dataTransfer: data, cancelable: true, bubbles: true })); })()`);
+
+  await verify('MusicXML のドロップで曲ディレクトリを作り、タイトルをテキストで表示する', async () => {
+    const xml = (await readFile(fixture('fixture-source.musicxml'), 'utf8'))
+      .replace('Fixture Song', '&lt;img src=x&gt; Fixture Song');
+    await drop('drop.musicxml', Buffer.from(xml));
+    await waitFor("byId('charts').value === 'song:drop' && pianoRhythm.game?.chart.id === 'drop'", 12000);
+    assert.equal(await run("byId('charts').selectedOptions[0].textContent"), '<img src=x> Fixture Song');
     assert.equal(await run("document.querySelectorAll('img').length"), 0);
-    await run("set('charts', 'ii-v-i', 'change')");
-    await waitFor("pianoRhythm.game?.chart.id === 'ii-v-i'");
+    assert.ok((await readFile(join(songs, 'drop', 'score.mscz'))).length > 0);
   });
 
-  await verify('.mscz を読み込めて、.mid は拒否する', async () => {
-    const mscz = execFileSync('python3', ['-c', `import base64, sys
-from tests.fixtures import chord, mscx, mscz
-sys.stdout.write(base64.b64encode(mscz(mscx([chord(63, 11, "whole")], title="e2e-mscz"))).decode())`],
-    { cwd: root, encoding: 'utf8' });
-    const id = 'import-' + createHash('sha256').update(Buffer.from(mscz, 'base64')).digest('hex');
-    imported.add(id);
-    const drop = (name, base64) => run(`(() => { const data = new DataTransfer();
-      const bytes = Uint8Array.from(atob(${JSON.stringify(base64)}), ch => ch.charCodeAt(0));
-      data.items.add(new File([bytes], ${JSON.stringify(name)}));
-      dispatchEvent(new DragEvent('drop', { dataTransfer: data, cancelable: true, bubbles: true })); })()`);
-    await drop('score.mscz', mscz);
-    await waitFor("byId('charts').value === " + JSON.stringify(id));
-    assert.equal(await run("byId('charts').selectedOptions[0].textContent"), 'e2e-mscz');
-    await drop('song.mid', btoa('MThd'));
+  await verify('.mscz を保存し、ブックマークをページの再読み込み後に選べる', async () => {
+    const original = await readFile(fixture('fixture.mscz'));
+    await drop('score.mscz', original);
+    await waitFor("byId('charts').value === 'song:score' && pianoRhythm.game?.chart.id === 'score'");
+    assert.deepEqual(await readFile(join(songs, 'score', 'score.mscz')), original);
+    assert.equal(await run("byId('open-song').disabled"), false);
+    await run("click('settings-button'); checked('loop-enabled', true); set('loop-start', 3, 'change'); set('loop-end', 4, 'change'); click('bookmark-save')");
+    await waitFor("byId('bookmarks').options.length === 2");
+    const manifest = JSON.parse(await readFile(join(songs, 'score', 'manifest.json'), 'utf8'));
+    assert.deepEqual(manifest.bookmarks, [{ name: '小節 4–5', a: { measure: 1, pass: 2 }, b: { measure: 3, pass: 1 } }]);
+    await cdp('Page.reload');
+    await waitFor(loaded);
+    await run("set('charts', 'song:score', 'change')");
+    await waitFor("byId('bookmarks').options.length === 2");
+    await run("click('settings-button'); set('bookmarks', 0, 'change')");
+    assert.deepEqual(await run("[byId('loop-enabled').checked, byId('loop-start').value, byId('loop-end').value]"), [true, '3', '4']);
+  });
+
+  await verify('壊れた保存から復帰し、楽譜を差し替えると再生位置とループを保って更新する', async () => {
+    const target = join(songs, 'score', 'score.mscz');
+    const editing = join(sandbox, 'edited.mscz');
+    execFileSync('python3', ['-c', `import sys
+from pathlib import Path
+from musescore import MuseScore
+from tests.fixtures import insert_measure
+source, target = map(Path, sys.argv[1:])
+source.write_bytes(insert_measure(Path('tests/data/fixture-source.musicxml').read_bytes()))
+MuseScore().convert(source, target)`, join(sandbox, 'edited.musicxml'), editing], { cwd: root });
+    await run('seekTo(7)');
+    await writeFile(target, 'broken');
+    await waitFor("byId('library-status').dataset.error === 'true'", 12000);
+    assert.equal(await run('pianoRhythm.game.chart.bars.length'), 5);
+    assert.equal(await run('pos()'), 7);
+    await rename(editing, target);
+    await waitFor("pianoRhythm.game.chart.bars.length === 6 && byId('library-status').dataset.error === 'false'", 12000);
+    assert.equal(await run('pos()'), 7);
+    assert.ok(await run('pianoRhythm.game.chart.notes.some(note => note.pitch === 79)'));
+    assert.deepEqual(await run("[byId('loop-enabled').checked, byId('loop-start').value, byId('loop-end').value]"), [true, '4', '5']);
+    await run("click('bookmark-delete')");
+    await waitFor("byId('bookmarks').options.length === 1");
+    const manifest = JSON.parse(await readFile(join(songs, 'score', 'manifest.json'), 'utf8'));
+    assert.deepEqual(manifest.bookmarks, []);
+  });
+
+  await verify('.mid を拒否する', async () => {
+    await drop('song.mid', Buffer.from('MThd'));
     await waitFor("byId('library-status').dataset.error === 'true'");
     assert.equal(await run("byId('library-status').textContent"), 'MuseScore 形式（.mscz / .mxl / .musicxml）のみ対応しています。');
     const rejected = errors.findIndex(error => error.includes('status of 400'));
@@ -419,7 +452,7 @@ sys.stdout.write(base64.b64encode(mscz(mscx([chord(63, 11, "whole")], title="e2e
   socket?.close();
   await Promise.all(children.slice().reverse().map(stop));
   await rm(profile, { force: true, recursive: true });
-  for (const id of imported) await rm(new URL('library/' + id + '.json', root), { force: true });
+  await rm(sandbox, { force: true, recursive: true });
   if (!success) {
     for (const child of children) console.error(child.error);
     for (const error of errors) console.error(error);

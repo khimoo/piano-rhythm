@@ -134,6 +134,8 @@ body.dragging .drop-zone { outline: 2px solid var(--cyan); background: #24485a; 
 .check:has(input:disabled) { color: #8293aa; cursor: default; }
 .loop { display: flex; align-items: center; gap: 6px; }
 .loop select { width: 56px; font: 11px var(--mono); }
+.bookmarks { display: flex; gap: 6px; }
+.bookmarks select { flex: 1; min-width: 0; }
 .judge-offset { display: grid; grid-template-columns: auto 1fr 52px; align-items: center; gap: 8px; }
 .judge-offset output { font: 11px var(--mono); text-align: right; }
 
