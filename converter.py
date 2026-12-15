@@ -14,7 +14,6 @@ from fractions import Fraction
 from hashlib import sha256
 from io import BytesIO
 import json
-from pathlib import Path
 import math
 import re
 import xml.etree.ElementTree as ET
@@ -22,13 +21,10 @@ import zipfile
 import zlib
 
 
-MAX_UPLOAD = 12 * 1024 * 1024
 MAX_XML = 32 * 1024 * 1024
 MAX_BARS = 20000
 MAX_NOTES = 200000
 DEFAULT_TEMPO = 500000
-DEFAULT_VELOCITY = 85
-UNSUPPORTED = "MuseScore 形式（.mscz / .mxl / .musicxml）のみ対応しています。"
 PITCH_CLASSES = dict(zip("CDEFGAB", (0, 2, 4, 5, 7, 9, 11)))
 SHARP_NAMES = ("C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "A♯", "B")
 ACCIDENTALS = {0: "", 1: "♯", -1: "♭", 2: "𝄪", -2: "𝄫"}
@@ -86,8 +82,7 @@ class Bar:
     start: Fraction
     end: Fraction
     meter: Meter
-    beat_count: int | None = None
-    measure: int | None = None
+    measure: int
     pass_number: int = 1
 
 
@@ -132,16 +127,13 @@ def score_chart(score, chart_id, fallback_title):
                           duration=end - start, velocity=note.velocity, hand=note.hand))
     notes.sort(key=lambda note: (note["start"], note["pitch"]))
     bars = []
-    for index, bar in enumerate(score.bars):
-        if bar.beat_count is None:
-            count = min(bar.meter.num, math.ceil((bar.end - bar.start) / bar.meter.beat))
-        else:
-            count = bar.beat_count
+    for bar in score.bars:
+        count = min(bar.meter.num, math.ceil((bar.end - bar.start) / bar.meter.beat))
         beat_positions = (bar.start + i * bar.meter.beat for i in range(count))
         bars.append(dict(number=bar.number, start=clock.to_seconds(bar.start),
                          end=clock.to_seconds(bar.end), num=bar.meter.num, den=bar.meter.den,
                          beats=[clock.to_seconds(pos) for pos in beat_positions],
-                         measure=index if bar.measure is None else bar.measure,
+                         measure=bar.measure,
                          **{"pass": bar.pass_number}))
     return dict(
         version=1, id=chart_id, title=(score.title or fallback_title)[:250],
@@ -177,17 +169,17 @@ def xml_root(raw):
     return root
 
 
-def archive_root(raw, label, suffixes, tags, required_child=None):
+def mxl_root(raw):
     with zipfile.ZipFile(BytesIO(raw)) as archive:
         entries = archive.infolist()
         if sum(item.file_size for item in entries) > MAX_XML:
-            raise ConversionError(f"展開後の {label} が大きすぎます。")
+            raise ConversionError("展開後の MXL が大きすぎます。")
         files = {item.filename: item for item in entries if not item.is_dir()}
 
         def read_root(name):
             entry = files[name]
             if entry.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
-                raise ConversionError(f"{label} の圧縮形式に対応していません。")
+                raise ConversionError("MXL の圧縮形式に対応していません。")
             with archive.open(entry) as stream:
                 return xml_root(stream.read(entry.file_size + 1))
 
@@ -195,30 +187,20 @@ def archive_root(raw, label, suffixes, tags, required_child=None):
         if "META-INF/container.xml" in files:
             try:
                 container = read_root("META-INF/container.xml")
-                container_paths = [
-                    path for entry in container.findall(".//rootfile")
-                    if (path := entry.get("full-path")) in files
-                ]
-                # MuseScore 4 lists score_style.mss (also <museScore>) before the .mscx score in container.xml.
-                candidates.extend(
-                    path for path in container_paths
-                    if path.lower().endswith(suffixes) and not path.startswith("Excerpts/")
-                )
-                candidates.extend(container_paths)
+                candidates.extend(path for entry in container.findall(".//rootfile")
+                                  if (path := entry.get("full-path")) in files)
             except ET.ParseError:
                 pass
-        # MuseScore keeps each part's excerpt as its own score; the full score must win.
-        candidates.extend(sorted((name for name in files if not name.startswith("META-INF/") and
-                                  name.lower().endswith(suffixes)),
-                                 key=lambda name: name.startswith("Excerpts/")))
+        candidates.extend(sorted(name for name in files if not name.startswith("META-INF/") and
+                                 name.lower().endswith((".xml", ".musicxml"))))
         for name in dict.fromkeys(candidates):
             try:
                 root = read_root(name)
             except ET.ParseError:
                 continue
-            if root.tag in tags and (required_child is None or root.find(required_child) is not None):
+            if root.tag in ("score-partwise", "score-timewise"):
                 return root
-    raise ConversionError(f"{label} に譜面ファイルが見つかりません。")
+    raise ConversionError("MXL に譜面ファイルが見つかりません。")
 
 
 def meter_from_xml(node, current):
@@ -557,228 +539,10 @@ def split_hand(pitch):
     return "R" if pitch >= 60 else "L"
 
 
-GRACE_BEFORE = {"acciaccatura", "appoggiatura", "grace4", "grace16", "grace32"}
-GRACE_AFTER = {"grace8after", "grace16after", "grace32after"}
-ACCIACCATURA = Fraction(1, 8)
-STAFF_HANDS = ("R", "L")
-
-
-def tpc_spelling(tpc):
-    if not -1 <= tpc <= 33:
-        return None
-    return "FCGDAEB"[(tpc + 1) % 7], (tpc + 1) // 7 - 2
-
-
-def tpc_name(pitch, tpc):
-    spelling = tpc_spelling(tpc)
-    return spelled_name(*spelling, pitch) if spelling else ""
-
-
-def mscx_harmony(node):
-    def name(tag):
-        text = node.findtext(f".//{tag}")
-        spelling = tpc_spelling(int(text)) if text else None
-        return spelling[0] + ACCIDENTALS[spelling[1]] if spelling else ""
-
-    root, suffix, bass = name("root"), node.findtext(".//name") or "", name("base")
-    if not root:
-        return suffix.strip()
-    return root + suffix + ("/" + bass if bass else "")
-
-
-def mscx_length(event, fallback_measure=Fraction(4)):
-    kind = event.findtext("durationType")
-    if kind == "measure":
-        duration = event.findtext("duration")
-        return Fraction(duration) * 4 if duration else fallback_measure
-    dots = int(event.findtext("dots", "0"))
-    if not 0 <= dots <= 8:
-        raise ConversionError("付点の数が多すぎます。")
-    return BEAT_UNITS[kind] * (2 - Fraction(1, 2**dots))
-
-
-@dataclass
-class MscxNote:
-    note: Note
-    tie_start: bool
-    tie_stop: bool
-
-
-@dataclass
-class MscxMeasure:
-    length: Fraction | None
-    meter: Meter | None = None
-    notes: list = field(default_factory=list)
-    tempos: dict = field(default_factory=dict)
-    chords: dict = field(default_factory=dict)
-
-
-def chord_notes(chord, start, length, warnings):
-    notes = []
-    for node in chord.findall("Note"):
-        pitch = int(node.findtext("pitch"))
-        if not 21 <= pitch <= 108:
-            warnings.add("88 鍵の範囲外の音符は省略しました。")
-            continue
-        tpc = node.findtext("tpc")
-        name = tpc_name(pitch, int(tpc)) if tpc else ""
-        tie_start = node.find("Spanner[@type='Tie']/next") is not None or node.find("Tie") is not None
-        tie_stop = node.find("Spanner[@type='Tie']/prev") is not None or node.find("endSpanner") is not None
-        notes.append(MscxNote(Note(pitch, start, length, DEFAULT_VELOCITY, name=name), tie_start, tie_stop))
-    return notes
-
-
-def read_mscx_measure(node, warnings, current_meter=Meter()):
-    length = node.get("len")
-    measure = MscxMeasure(Fraction(length) * 4 if length else None)
-    if node.find("startRepeat") is not None or node.find("endRepeat") is not None:
-        warnings.add("反復記号は展開せず、書かれた順に並べました。")
-    active_meter = current_meter
-    for voice in node.findall("voice"):
-        cursor = Fraction(0)
-        tuplets, nested, graces = {}, [], []
-        for event in voice:
-            tag = event.tag
-            if tag == "TimeSig":
-                sig_n, sig_d = event.findtext("sigN"), event.findtext("sigD")
-                if not sig_n or not sig_d:
-                    continue
-                num, den = int(sig_n), int(sig_d)
-                if not 1 <= num <= 255 or not 1 <= den <= 1024:
-                    raise ConversionError("拍子を読み込めません。")
-                measure.meter = active_meter = Meter(num, den)
-            elif tag == "Tempo":
-                tempo_text = event.findtext("tempo")
-                if tempo_text:
-                    measure.tempos[cursor] = microseconds(float(tempo_text) * 60)
-            elif tag == "Harmony":
-                if symbol := mscx_harmony(event):
-                    measure.chords[cursor] = symbol
-            elif tag == "Jump":
-                warnings.add("D.C.・D.S. などの移動記号は省略しました。")
-            elif tag == "location":
-                cursor += Fraction(event.findtext("fractions", "0")) * 4
-            elif tag == "Tuplet":
-                # MuseScore 3 names tuplets by id; MuseScore 4 brackets them with <endTuplet/>.
-                parent = event.findtext("Tuplet")
-                ratio = (Fraction(int(event.findtext("normalNotes")), int(event.findtext("actualNotes")))
-                         * (tuplets[parent] if parent else nested[-1] if nested else 1))
-                if event.get("id"):
-                    tuplets[event.get("id")] = ratio
-                else:
-                    nested.append(ratio)
-            elif tag == "endTuplet":
-                if nested:
-                    nested.pop()
-            elif tag in ("Chord", "Rest"):
-                tuplet = event.findtext("Tuplet")
-                fallback = measure.length or active_meter.length
-                length = mscx_length(event, fallback) * (tuplets[tuplet] if tuplet else nested[-1] if nested else 1)
-                kinds = {child.tag for child in event}
-                if tag == "Chord" and kinds & GRACE_AFTER:
-                    warnings.add("後打ちの装飾音符は省略しました。")
-                    continue
-                if tag == "Chord" and kinds & GRACE_BEFORE:
-                    graces.append((event, length, "acciaccatura" in kinds))
-                    continue
-                onset = cursor
-                if tag == "Chord":
-                    # Grace notes take their time from the start of the main note, as MuseScore plays them.
-                    for grace, written, short in graces:
-                        steal = min(ACCIACCATURA if short else written, (cursor + length - onset) / 2)
-                        measure.notes.extend(chord_notes(grace, onset, steal, warnings))
-                        onset += steal
-                    measure.notes.extend(chord_notes(event, onset, cursor + length - onset, warnings))
-                graces.clear()
-                cursor += length
-    return measure
-
-
-def parse_mscx(root):
-    if root.tag != "museScore":
-        raise ConversionError("MuseScore の譜面ではありません。")
-    if not re.match(r"[3-9]\.", root.get("version", "")):
-        raise ConversionError("MuseScore 3 以降で保存した .mscz を選んでください。")
-    node = root.find("Score")
-    if node is None:
-        raise ConversionError("MuseScore の譜面ではありません。")
-    meta = {tag.get("name"): (tag.text or "").strip() for tag in node.findall("metaTag")}
-    score = Score(title=meta.get("workTitle", ""), composer=meta.get("composer", ""))
-    staves = [staff for staff in node.findall("Staff") if staff.find("Measure") is not None]
-    if len(staves) > len(STAFF_HANDS):
-        score.warnings.add("3段目以降の譜表は省略しました。")
-    staves = [staff.findall("Measure") for staff in staves[:len(STAFF_HANDS)]]
-    if max(map(len, staves), default=0) > MAX_BARS:
-        raise ConversionError("小節が多すぎます。譜面を分割してください。")
-    rows = []
-    for measures in staves:
-        staff_meter = Meter()
-        staff_rows = []
-        for measure in measures:
-            parsed = read_mscx_measure(measure, score.warnings, staff_meter)
-            if parsed.meter:
-                staff_meter = parsed.meter
-            staff_rows.append(parsed)
-        rows.append(staff_rows)
-    meter = Meter()
-    position = Fraction(0)
-    next_number = 1
-    ties = {}
-    for index, first in enumerate(rows[0] if rows else []):
-        row = [measures[index] for measures in rows if index < len(measures)]
-        meter = next((measure.meter for measure in row if measure.meter), meter)
-        length = first.length or meter.length
-        number = 0 if index == 0 and length < meter.length else next_number
-        next_number = number + 1
-        score.bars.append(Bar(number, position, position + length, meter))
-        for hand, measure in zip(STAFF_HANDS, row):
-            score.tempos.update({position + at: tempo for at, tempo in measure.tempos.items()})
-            score.chords.update({position + at: symbol for at, symbol in measure.chords.items()})
-            for item in measure.notes:
-                note = item.note
-                note.start += position
-                note.hand = hand
-                key = hand, note.pitch
-                tail = ties.pop(key, None) if item.tie_stop else None
-                if tail is not None and tail.start + tail.length == note.start:
-                    tail.length += note.length
-                else:
-                    tail = note
-                    score.notes.append(note)
-                if item.tie_start:
-                    ties[key] = tail
-        position += length
-    score.end = position
-    return score
-
-
 def read_musicxml(raw, *, compressed=False):
     try:
-        root = (archive_root(raw, "MXL", (".xml", ".musicxml"), ("score-partwise", "score-timewise"))
-                if compressed else xml_root(raw))
+        root = mxl_root(raw) if compressed else xml_root(raw)
         return parse_xml(root)
-    except ConversionError:
-        raise
-    except (ET.ParseError, zipfile.BadZipFile, ValueError, TypeError, KeyError,
-            RuntimeError, ArithmeticError, OSError, zlib.error) as error:
-        raise ConversionError("譜面の形式が不正か、ファイルが壊れています。") from error
-
-
-def convert(name, raw):
-    path = Path(name)
-    suffix = path.suffix.lower()
-    if suffix not in (".mscz", ".mxl", ".musicxml"):
-        raise ConversionError(UNSUPPORTED)
-    if not raw:
-        raise ConversionError("ファイルが空です。")
-    if len(raw) > MAX_UPLOAD:
-        raise ConversionError("ファイルは 12 MiB 以下にしてください。")
-    try:
-        if suffix == ".mscz":
-            score = parse_mscx(archive_root(raw, "MSCZ", (".mscx",), ("museScore",), required_child="Score"))
-        else:
-            score = read_musicxml(raw, compressed=suffix == ".mxl")
-        return score_chart(score, "import-" + sha256(raw).hexdigest(), path.stem or "読み込んだ譜面")
     except ConversionError:
         raise
     except (ET.ParseError, zipfile.BadZipFile, ValueError, TypeError, KeyError,

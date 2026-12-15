@@ -21,7 +21,7 @@ class FixtureMuseScore:
         return DATA / "fixture.mxl"
 
     def convert(self, source, target):
-        if source.read_bytes() == b"broken":
+        if source.read_bytes() == b"<broken":
             raise ConversionError("invalid score")
         target.write_bytes((DATA / "fixture.mscz").read_bytes())
 

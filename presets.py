@@ -21,7 +21,7 @@ def practice_score(chart_id, title, bpm, meter, progression, swung=False):
     score = Score(title=title, tempos={0: microseconds(bpm)})
     for i, symbol in enumerate(progression):
         bar = meter.length * i
-        score.bars.append(Bar(i + 1, bar, bar + meter.length, meter))
+        score.bars.append(Bar(i + 1, bar, bar + meter.length, meter, measure=i))
         score.chords[bar] = symbol
         root, lower, voicing, line = HARMONY[symbol]
         score.notes.extend([Note(root, bar, F(3, 2), 77, "L"),

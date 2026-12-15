@@ -3,16 +3,20 @@ from pathlib import Path
 import unittest
 from zipfile import ZipFile
 
-from converter import ConversionError, MAX_XML, convert, read_musicxml
-from tests.fixtures import (BASIC_MSCZ, BASIC_XML, TIE_START, TIE_STOP, chord, mscx, mscz, mxl, note,
-                            rest, xml)
+from converter import ConversionError, MAX_XML, read_musicxml, score_chart
+from tests.fixtures import BASIC_XML, mxl, note, xml
+
+
+def chart_from_xml(name, raw):
+    score = read_musicxml(raw, compressed=name.endswith(".mxl"))
+    return score_chart(score, "test", "Test")
 
 
 class XmlConversionTests(unittest.TestCase):
     def test_musescore_export_has_written_addresses_and_passes(self):
         path = Path(__file__).with_name("data") / "fixture.mxl"
         score = read_musicxml(path.read_bytes(), compressed=True)
-        chart = convert(path.name, path.read_bytes())
+        chart = chart_from_xml(path.name, path.read_bytes())
         self.assertEqual([(bar["measure"], bar["pass"]) for bar in chart["bars"]],
                          [(0, 1), (1, 1), (2, 1), (1, 2), (3, 1)])
         self.assertEqual([(note["pitch"], note["hand"]) for note in chart["notes"]],
@@ -69,7 +73,7 @@ class XmlConversionTests(unittest.TestCase):
         score = ('<?xml version="1.0" encoding="UTF-16"?>'
                  '<!DOCTYPE score-partwise SYSTEM "http://example.invalid/musicxml.dtd">'
                  + score).encode("utf-16")
-        chart = convert("曲.musicxml", score)
+        chart = chart_from_xml("曲.musicxml", score)
         self.assertEqual((chart["title"], chart["composer"]), ("テスト", "奏者"))
         self.assertEqual([(n["pitch"], n["name"], n["hand"]) for n in chart["notes"]],
                          [(60, "C4", "L"), (72, "C5", "R"), (76, "E5", "R"), (46, "A♯2", "L")])
@@ -86,7 +90,7 @@ class XmlConversionTests(unittest.TestCase):
         score = xml("<attributes><divisions>4</divisions></attributes>"
                     + note("E", 4, extra="").replace("<step>E</step>", "<step>E</step><alter>-1</alter>")
                     + note("D", 4).replace("<step>D</step>", "<step>D</step><alter>1</alter>"))
-        chart = convert("names.musicxml", score)
+        chart = chart_from_xml("names.musicxml", score)
         self.assertEqual([(n["pitch"], n["name"]) for n in chart["notes"]], [(63, "E♭4"), (63, "D♯4")])
 
     def test_repeats_first_and_second_endings_and_jump_warning(self):
@@ -99,7 +103,7 @@ class XmlConversionTests(unittest.TestCase):
             '<direction><direction-type><words>D.S. al Coda</words></direction-type></direction>'
             + note("F"),
         )
-        chart = convert("score.musicxml", score)
+        chart = chart_from_xml("score.musicxml", score)
         self.assertEqual([n["pitch"] for n in chart["notes"]], [60, 62, 60, 64, 65])
         self.assertEqual([bar["number"] for bar in chart["bars"]], [1, 2, 3, 4, 5])
         self.assertTrue(any("D.S." in warning for warning in chart["warnings"]))
@@ -108,13 +112,13 @@ class XmlConversionTests(unittest.TestCase):
         score = (b'<score-partwise><part id="lower"><measure>' + note("C", 4).encode()
                  + b'</measure></part><part id="upper"><measure>' + note("D", 4).encode()
                  + b"</measure></part></score-partwise>")
-        chart = convert("parts.musicxml", score)
+        chart = chart_from_xml("parts.musicxml", score)
         self.assertEqual([(n["pitch"], n["hand"]) for n in chart["notes"]], [(60, "L"), (62, "R")])
 
     def test_mxl_rootfile_and_fallback(self):
         for use_container in [True, False]:
             with self.subTest(container=use_container):
-                chart = convert("score.mxl", mxl(BASIC_XML, use_container))
+                chart = chart_from_xml("score.mxl", mxl(BASIC_XML, use_container))
                 self.assertEqual([n["hand"] for n in chart["notes"]], ["R", "L"])
 
     def test_mxl_finds_a_score_when_the_rootfile_reference_is_broken(self):
@@ -125,7 +129,7 @@ class XmlConversionTests(unittest.TestCase):
                              '</rootfiles></container>')
             zipped.writestr("page.pdf", b"%PDF-1.4")
             zipped.writestr("score.musicxml", BASIC_XML)
-        chart = convert("fallback.mxl", archive.getvalue())
+        chart = chart_from_xml("fallback.mxl", archive.getvalue())
         self.assertEqual([n["pitch"] for n in chart["notes"]], [60, 55])
 
     def test_mxl_expansion_limit_and_xml_entity_and_timewise_rejected(self):
@@ -133,87 +137,14 @@ class XmlConversionTests(unittest.TestCase):
         with ZipFile(archive, "w", compression=8) as zipped:
             zipped.writestr("large.xml", b" " * (MAX_XML + 1))
         with self.assertRaisesRegex(ConversionError, "大きすぎます"):
-            convert("large.mxl", archive.getvalue())
+            chart_from_xml("large.mxl", archive.getvalue())
         entity = '<!DOCTYPE score-partwise [<!ENTITY payload "test">]><score-partwise/>'
         for encoding in ["utf-8", "utf-16"]:
             with self.assertRaisesRegex(ConversionError, "実体宣言"):
-                convert("entity.musicxml", entity.encode(encoding))
+                chart_from_xml("entity.musicxml", entity.encode(encoding))
         with self.assertRaisesRegex(ConversionError, "score-timewise"):
-            convert("timewise.musicxml", b"<score-timewise/>")
+            chart_from_xml("timewise.musicxml", b"<score-timewise/>")
 
-
-class MsczConversionTests(unittest.TestCase):
-    def test_pickup_ties_graces_rests_tempo_and_tpc_names(self):
-        right = [
-            ("1/4", '<TimeSig><sigN>3</sigN><sigD>4</sigD></TimeSig><Tempo><tempo>2</tempo></Tempo>'
-                    + chord(63, 11)),
-            '<Harmony><root>16</root><name>m7</name></Harmony>'
-            + chord(65, 13, "eighth", "<acciaccatura/>")
-            + chord(66, 20, "half", "<dots>1</dots>", TIE_START),
-            chord(66, 20, inside=TIE_STOP) + rest()
-            + chord(75, 23, "eighth", "<appoggiatura/>") + chord(76, 18),
-        ]
-        left = [
-            ("1/4", rest()),
-            chord(48, 14, "half", "<dots>1</dots>"),
-            rest("measure", "<duration>3/4</duration>"),
-        ]
-        chart = convert("曲.mscz", mscz(mscx(right, left)))
-        self.assertEqual((chart["title"], chart["composer"]), ("ワルツ", "作曲者"))
-        self.assertEqual([(n["name"], n["hand"], n["start"], n["duration"]) for n in chart["notes"]], [
-            ("E♭4", "R", 0, .5),
-            ("C3", "L", .5, 1.5),
-            ("F4", "R", .5, .0625),
-            ("F♯4", "R", .5625, 1.9375),
-            ("D♯5", "R", 3, .25),
-            ("E5", "R", 3.25, .25),
-        ])
-        self.assertEqual([n["pitch"] for n in chart["notes"]], [63, 48, 65, 66, 75, 76])
-        self.assertEqual(chart["bars"], [
-            {"number": 0, "start": 0, "end": .5, "num": 3, "den": 4, "beats": [0], "measure": 0, "pass": 1},
-            {"number": 1, "start": .5, "end": 2, "num": 3, "den": 4, "beats": [.5, 1, 1.5], "measure": 1, "pass": 1},
-            {"number": 2, "start": 2, "end": 3.5, "num": 3, "den": 4, "beats": [2, 2.5, 3], "measure": 2, "pass": 1},
-        ])
-        self.assertEqual(chart["tempos"], [{"time": 0, "bpm": 120}])
-        self.assertEqual(chart["chords"], [{"time": .5, "symbol": "Dm7"}])
-        self.assertEqual(chart["duration"], 3.5)
-        self.assertEqual(chart["warnings"], [])
-
-    def test_tuplets_from_musescore_3_and_4_and_extra_staves(self):
-        triplet = ("<Tuplet{id}><normalNotes>2</normalNotes><actualNotes>3</actualNotes>"
-                   "<baseNote>eighth</baseNote></Tuplet>")
-        four = triplet.format(id="") + "".join(chord(60 + i, 14 + 2 * i, "eighth") for i in range(3))
-        four += "<endTuplet/>" + rest("half", "<dots>1</dots>")
-        three = triplet.format(id=' id="1"') + "".join(
-            chord(60 + i, 14 + 2 * i, "eighth", "<Tuplet>1</Tuplet>") for i in range(3)) + rest("half", "<dots>1</dots>")
-        for version, voice in [("4.20", four), ("3.02", three)]:
-            with self.subTest(version=version):
-                chart = convert("t.mscz", mscz(mscx([voice], [rest("whole")], [chord(40, 18, "whole")],
-                                                    version=version)))
-                self.assertEqual([round(n["start"], 6) for n in chart["notes"]], [0, round(1 / 6, 6), round(1 / 3, 6)])
-                self.assertEqual({n["hand"] for n in chart["notes"]}, {"R"})
-                self.assertEqual(chart["bars"][0]["number"], 1)
-                self.assertIn("3段目以降の譜表は省略しました。", chart["warnings"])
-
-    def test_archive_without_container_prefers_the_full_score_and_rejects_old_files(self):
-        excerpt = mscx([chord(40, 18)])
-        archive = BytesIO()
-        with ZipFile(archive, "w") as zipped:
-            zipped.writestr("Excerpts/Left/Left.mscx", excerpt)
-            zipped.writestr("Thumbnails/thumbnail.png", b"\x89PNG")
-            zipped.writestr("score.mscx", mscx([chord(60, 14)], [chord(55, 15)]))
-        chart = convert("full.mscz", archive.getvalue())
-        self.assertEqual([(n["name"], n["hand"]) for n in chart["notes"]], [("G3", "L"), ("C4", "R")])
-        self.assertEqual(convert("basic.mscz", BASIC_MSCZ)["notes"], chart["notes"])
-        with self.assertRaisesRegex(ConversionError, "MuseScore 3 以降"):
-            convert("old.mscz", mscz(mscx([chord(60, 14)], version="2.06")))
-
-    def test_midi_and_other_formats_are_rejected_with_the_supported_list(self):
-        for name in ["曲.mid", "曲.midi", "曲.xml", "曲.mscx"]:
-            with self.subTest(name=name):
-                with self.assertRaisesRegex(ConversionError,
-                                            r"^MuseScore 形式（\.mscz / \.mxl / \.musicxml）のみ対応しています"):
-                    convert(name, b"MThd")
 
 if __name__ == "__main__":
     unittest.main()

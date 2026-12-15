@@ -1,5 +1,4 @@
 from contextlib import contextmanager
-from hashlib import sha256
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
@@ -12,16 +11,13 @@ from tempfile import TemporaryDirectory
 from threading import Thread
 import time
 from urllib.parse import urlencode
-from uuid import uuid4
-
-from tests.fixtures import BASIC_XML, chord, mscx, mscz, mxl
 
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 def request(port, path, method="GET", body=None):
-    connection = HTTPConnection("127.0.0.1", port, timeout=2)
+    connection = HTTPConnection("127.0.0.1", port, timeout=25)
     try:
         connection.request(method, path, body=body)
         response = connection.getresponse()
@@ -41,8 +37,8 @@ def command(port):
 
 
 @contextmanager
-def launch(port):
-    process = subprocess.Popen(command(port), cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+def launch(port, env):
+    process = subprocess.Popen(command(port), cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
         for _ in range(100):
             if process.poll() is not None:
@@ -126,25 +122,27 @@ def test_browser_launch(port):
 
 def main():
     port = free_port()
-    nonce = uuid4().hex
-    xml = BASIC_XML.replace(b"</score-partwise>", f"<!--{nonce}--></score-partwise>".encode())
-    cases = [("sample.musicxml", xml), ("sample.mxl", mxl(xml)),
-             ("sample.mscz", mscz(mscx([chord(60, 14)], title=nonce)))]
-    created = []
-    try:
-        with launch(port) as first:
+    data = Path(__file__).with_name("data")
+    cases = [("xml.musicxml", data / "fixture-source.musicxml"), ("mxl.mxl", data / "fixture.mxl"),
+             ("fixture.mscz", data / "fixture.mscz")]
+    with TemporaryDirectory() as sandbox:
+        songs = Path(sandbox) / "songs"
+        env = dict(os.environ, PIANO_RHYTHM_SONGS=str(songs), XDG_CACHE_HOME=str(Path(sandbox) / "cache"))
+        with launch(port, env) as first:
             assert request(port, "/")[0] == 200
             assert request(port, "/api/charts")[0] == 200
             print("GET / と GET /api/charts が 200")
-            for name, body in cases:
-                file = ROOT / "library" / ("import-" + sha256(body).hexdigest() + ".json")
-                assert not file.exists()
-                created.append(file)
-                status, payload = request(port, "/api/convert?" + urlencode({"name": name}), "POST", body)
+            for name, source in cases:
+                endpoint = "/api/songs?" + urlencode({"name": name})
+                status, payload = request(port, endpoint, "POST", source.read_bytes())
                 assert status == 200, payload
                 result = json.loads(payload)
                 assert result["chart"]["notes"]
-                print("POST /api/convert " + name + " が 200")
+                score = songs / result["chart"]["id"] / "score.mscz"
+                assert score.is_file()
+                if name.endswith(".mscz"):
+                    assert score.read_bytes() == source.read_bytes()
+                print("POST /api/songs " + name + " が 200")
             second = subprocess.run(command(port), cwd=ROOT, capture_output=True, timeout=5)
             assert second.returncode == 0 and not second.stdout, second
             assert first.poll() is None and request(port, "/api/health")[0] == 200
@@ -156,9 +154,6 @@ def main():
             print("最初に起動したサーバーは停止")
         else:
             raise AssertionError("停止後のポートが応答しました。")
-    finally:
-        for file in created:
-            file.unlink(missing_ok=True)
     with HTTPServer(("127.0.0.1", 0), ForeignServer) as foreign:
         thread = Thread(target=foreign.serve_forever)
         thread.start()

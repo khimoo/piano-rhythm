@@ -10,10 +10,12 @@ from stat import S_ISREG
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from threading import Lock
 
-from converter import ConversionError, MAX_UPLOAD, UNSUPPORTED, read_musicxml, score_chart
+from converter import ConversionError, read_musicxml, score_chart
 from musescore import MuseScore
 
 
+MAX_UPLOAD = 12 * 1024 * 1024
+UNSUPPORTED = "MuseScore 形式（.mscz / .mxl / .musicxml）のみ対応しています。"
 SLUG = re.compile(r"[\w-]+")
 ROOT = Path(__file__).resolve().parent
 
