@@ -61,6 +61,21 @@ class SongManifestTests(unittest.TestCase):
             self.assertEqual(result["version"], 2)
             self.assertEqual(len(result["measure_hashes"]), 4)
 
+    def test_broken_manifest_keeps_the_song_playable_and_is_not_overwritten(self):
+        with TemporaryDirectory() as temp:
+            path = Path(temp)
+            songs = Songs(path, FixtureMuseScore())
+            entry = songs.import_file("曲.mscz", (DATA / "fixture.mscz").read_bytes())
+            manifest = path / "曲" / "manifest.json"
+            manifest.write_text("{broken")
+            loaded = songs.chart("曲")
+            self.assertTrue(loaded["chart"]["bars"])
+            self.assertEqual(loaded["bookmarks"], [])
+            self.assertIn("manifest.json", loaded["error"])
+            with self.assertRaises(ConversionError):
+                songs.save_bookmarks("曲", entry["revision"], [BOOKMARK])
+            self.assertEqual(manifest.read_text(), "{broken")
+
     def test_failed_content_stays_failed_until_the_bytes_change(self):
         with TemporaryDirectory() as temp:
             root = Path(temp)

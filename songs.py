@@ -193,7 +193,10 @@ class Songs:
     def _entry(self, directory, state):
         result = state.revision()
         good = state.good
-        manifest = read_manifest(directory / "manifest.json")
+        try:
+            manifest = read_manifest(directory / "manifest.json")
+        except ConversionError as error:
+            return dict(result, chart=good.chart, bookmarks=[], error=str(error))
         old = tuple(manifest.get("measure_hashes", []))
         bookmarks = [dict(item, a=rebase(item["a"], old, good.measure_hashes),
                           b=rebase(item["b"], old, good.measure_hashes))

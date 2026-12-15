@@ -43,7 +43,7 @@
               chmod +x "$appDir/piano-rhythm"
               patchShebangs "$appDir/piano-rhythm"
               makeWrapper "$appDir/piano-rhythm" "$out/bin/piano-rhythm" \
-                --set PIANO_RHYTHM_MSCORE "${pkgs.musescore}/bin/mscore"
+                --set-default PIANO_RHYTHM_MSCORE "${pkgs.musescore}/bin/mscore"
 
               cp static/piano.svg "$out/share/icons/hicolor/scalable/apps/piano-rhythm.svg"
 
