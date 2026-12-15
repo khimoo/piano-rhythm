@@ -68,3 +68,15 @@ def mscx(*staves, version="4.20", title="ワルツ", composer="作曲者"):
 
 BASIC_XML = xml("<attributes><divisions>4</divisions></attributes>" + note("C") + note("G", 3))
 BASIC_MSCZ = mscz(mscx([chord(60, 14)], [chord(55, 15)]))
+
+
+def insert_measure(xml):
+    insertion = (b'<measure number="2">'
+                 b'<note><pitch><step>G</step><octave>5</octave></pitch><duration>4</duration>'
+                 b'<voice>1</voice><type>whole</type><staff>1</staff></note>'
+                 b'<backup><duration>4</duration></backup>'
+                 b'<note><rest/><duration>4</duration><voice>5</voice><type>whole</type><staff>2</staff></note>'
+                 b'</measure>')
+    for number in (4, 3, 2):
+        xml = xml.replace(f'<measure number="{number}">'.encode(), f'<measure number="{number + 1}">'.encode())
+    return xml.replace(b'<measure number="3">', insertion + b'<measure number="3">', 1)
