@@ -25,7 +25,11 @@
             version = "0.1.0";
             src = self;
 
-            nativeBuildInputs = [ pkgs.python3 ];
+            nativeBuildInputs = [
+              pkgs.makeWrapper
+              pkgs.python3
+            ];
+            nativeInstallCheckInputs = [ pkgs.musescore ];
 
             dontBuild = true;
 
@@ -35,10 +39,11 @@
               appDir="$out/share/piano-rhythm"
               mkdir -p "$appDir" "$out/bin" "$out/share/applications" "$out/share/icons/hicolor/scalable/apps"
 
-              cp -r piano-rhythm server.py converter.py presets.py static "$appDir/"
+              cp -r piano-rhythm server.py converter.py musescore.py presets.py songs.py static "$appDir/"
               chmod +x "$appDir/piano-rhythm"
               patchShebangs "$appDir/piano-rhythm"
-              ln -s "$appDir/piano-rhythm" "$out/bin/piano-rhythm"
+              makeWrapper "$appDir/piano-rhythm" "$out/bin/piano-rhythm" \
+                --set PIANO_RHYTHM_MSCORE "${pkgs.musescore}/bin/mscore"
 
               cp static/piano.svg "$out/share/icons/hicolor/scalable/apps/piano-rhythm.svg"
 
@@ -59,7 +64,9 @@ EOF
             doInstallCheck = true;
             installCheckPhase = ''
               runHook preInstallCheck
-              PYTHONPATH="$out/share/piano-rhythm:." python3 -m unittest discover -s tests -p "test_*.py"
+              export PIANO_RHYTHM_MSCORE="${pkgs.musescore}/bin/mscore"
+              test -x "$PIANO_RHYTHM_MSCORE"
+              PYTHONPATH="$out/share/piano-rhythm:." python3 -m unittest discover -v -s tests -p "test_*.py"
               runHook postInstallCheck
             '';
 
