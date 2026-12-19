@@ -47,7 +47,7 @@ class ServerTests(unittest.TestCase):
     def upload(self, name, body, **headers):
         return self.request("POST", "/api/songs?" + urlencode({"name": name}), body, headers)
 
-    def test_presets_static_and_health(self):
+    def test_static_health_and_empty_library(self):
         status, headers, body = self.request("GET", "/")
         self.assertEqual(status, 200)
         self.assertIn(b"Piano Rhythm", body)
@@ -56,13 +56,8 @@ class ServerTests(unittest.TestCase):
         for endpoint in ["/api/health", "/api/charts"]:
             status, _, body = self.request("GET", endpoint)
             self.assertEqual(status, 200)
-        presets = json.loads(body)["charts"]
-        self.assertGreaterEqual(len(presets), 2)
-        chart_id = presets[0]["id"]
-        status, _, body = self.request("GET", f"/api/charts/{chart_id}")
-        self.assertEqual(status, 200)
-        self.assertTrue(json.loads(body)["notes"])
-        self.assertEqual(self.request("GET", f"/api/charts/{chart_id}/midi")[0], 404)
+        self.assertEqual(json.loads(body)["charts"], [])
+        self.assertEqual(self.request("GET", "/api/charts/ii-v-i")[0], 404)
 
     def test_import_creates_a_song_and_concurrent_retries_reuse_it(self):
         origin = f"http://{self.server.authority}"
@@ -84,7 +79,7 @@ class ServerTests(unittest.TestCase):
         hidden.mkdir()
         (hidden / "score.mscz").write_bytes(MSCZ)
         charts = json.loads(self.request("GET", "/api/charts")[2])["charts"]
-        self.assertEqual({chart["id"] for chart in charts if chart["source"] == "song"}, {"曲", "曲-2", "xml", "mxl"})
+        self.assertEqual({chart["id"] for chart in charts}, {"曲", "曲-2", "xml", "mxl"})
 
     def test_revision_bookmarks_conflict_and_open(self):
         entry = json.loads(self.upload("score.mscz", MSCZ)[2])

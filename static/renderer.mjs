@@ -101,15 +101,28 @@ export class Roll {
 
   draw(game, now) {
     if (this.dpr !== window.devicePixelRatio) this.resize();
-    if (!this.width || !this.chart) return;
+    if (!this.width) return;
     const { ctx, width, height, judgeY } = this;
+    ctx.clearRect(0, 0, width, height);
+    ctx.fillStyle = this.background;
+    ctx.fillRect(0, 0, width, judgeY);
+    if (game) this.notes(game, now);
+    ctx.fillStyle = '#66ddf5';
+    ctx.shadowBlur = 12;
+    ctx.shadowColor = '#3ac6ed';
+    ctx.fillRect(0, judgeY - 1, width, 2);
+    ctx.shadowBlur = 0;
+    for (const [key, end] of this.wrong) if (end <= now) this.wrong.delete(key);
+    for (const [key, light] of this.lit) if (light.until <= now) this.lit.delete(key);
+    this.keyboard(game?.held ?? new Set());
+  }
+
+  notes(game, now) {
+    const { ctx, width, judgeY } = this;
     const time = game.position(now);
     const top = 12;
     const yAt = timeOnChart => judgeY - (timeOnChart - time) * (judgeY - top) / AHEAD;
     const until = time + AHEAD + .18;
-    ctx.clearRect(0, 0, width, height);
-    ctx.fillStyle = this.background;
-    ctx.fillRect(0, 0, width, judgeY);
     ctx.save();
     ctx.beginPath();
     ctx.rect(0, 0, width, judgeY);
@@ -124,14 +137,6 @@ export class Roll {
     }
     this.chords(time, until, yAt);
     ctx.restore();
-    ctx.fillStyle = '#66ddf5';
-    ctx.shadowBlur = 12;
-    ctx.shadowColor = '#3ac6ed';
-    ctx.fillRect(0, judgeY - 1, width, 2);
-    ctx.shadowBlur = 0;
-    for (const [key, end] of this.wrong) if (end <= now) this.wrong.delete(key);
-    for (const [key, light] of this.lit) if (light.until <= now) this.lit.delete(key);
-    this.keyboard(game.held);
   }
 
   grid(time, until, yAt) {

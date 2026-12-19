@@ -158,7 +158,7 @@ class Songs:
             state = self._states.get(slug)
             good = state.good if state is not None else None
             chart = good.chart if good else {"title": slug, "composer": "", "duration": None}
-            entries.append(dict(id=slug, source="song", title=chart["title"],
+            entries.append(dict(id=slug, title=chart["title"],
                                 composer=chart["composer"], duration=chart["duration"]))
         return entries
 

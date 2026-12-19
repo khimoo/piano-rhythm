@@ -149,9 +149,10 @@ try {
       const scale = canvas.width / rect.width;
       let whites = 0;
       for (let key = 21; key < pitch; key++) if (![1, 3, 6, 8, 10].includes(key % 12)) whites++;
-      const [r, g] = canvas.getContext('2d').getImageData(Math.round((whites + .5) * rect.width / 52 * scale),
+      // Off-center: C keys draw their octave name (C3, C8) across the middle.
+      const [r, g] = canvas.getContext('2d').getImageData(Math.round((whites + .2) * rect.width / 52 * scale),
         Math.round((rect.height - 12) * scale), 1, 1).data;
-      return r > 200 && g < 160 ? 'wrong' : r < 160 && g > 180 ? 'lit' : 'idle';
+      return r > 200 && g < 160 ? 'wrong' : r < 160 && g > 180 ? 'lit' : r > 200 && g > 200 ? 'idle' : 'blank';
     };
     window.pressAndLook = async pitch => {
       midi.send(pitch);
@@ -174,11 +175,24 @@ try {
     const windowsVirtualKeyCode = { Escape: 27, ' ': 32 }[key];
     await cdp('Input.dispatchKeyEvent', { type, key, code, autoRepeat, windowsVirtualKeyCode });
   };
-  const chart = await fetch(url + '/api/charts/ii-v-i').then(reply => reply.json());
-  const loaded = "byId('charts').selectedOptions[0]?.textContent.includes('ジャズ基礎') && pianoRhythm.game";
+  const loaded = "byId('charts').value === 'drop' && pianoRhythm.game?.chart.id === 'drop'";
+  const drop = (name, bytes) => run(`(() => { const data = new DataTransfer();
+    const bytes = Uint8Array.from(atob(${JSON.stringify(bytes.toString('base64'))}), ch => ch.charCodeAt(0));
+    data.items.add(new File([bytes], ${JSON.stringify(name)}));
+    dispatchEvent(new DragEvent('drop', { dataTransfer: data, cancelable: true, bubbles: true })); })()`);
+
+  await verify('曲が 0 件でも 88 鍵を描き、曲選択・MuseScore で開く・ブックマークを無効にして追加方法を案内する', async () => {
+    await waitFor("byId('library-status').textContent.startsWith('曲がありません。')");
+    assert.equal(await run("byId('library-status').dataset.error"), 'false');
+    assert.match(await run("byId('library-status').textContent"), /＋ 開く.*ドロップ/);
+    assert.deepEqual(await run("[...byId('charts').options].map(option => option.textContent)"), ['曲がありません']);
+    assert.equal(await run("byId('charts').disabled && byId('open-song').disabled"), true);
+    assert.equal(await run("byId('bookmarks').disabled && byId('bookmark-save').disabled && byId('bookmark-delete').disabled"), true);
+    assert.equal(await run('pianoRhythm.game'), undefined);
+    await waitFor("keyColor(21) === 'idle' && keyColor(60) === 'idle' && keyColor(108) === 'idle'");
+  });
 
   await verify('1280×800 は操作バーと鍵盤だけで、両手/右/左・繰り返し・後ろから・正誤率が上のバーにある', async () => {
-    await waitFor(loaded);
     assert.equal(await run('document.documentElement.scrollHeight === 800'), true);
     assert.equal(await run("byId('roll').getBoundingClientRect().height > 800 * .9"), true);
     assert.equal(await run("document.querySelector('.bar').getBoundingClientRect().height < 50"), true);
@@ -193,9 +207,20 @@ try {
       ['charts', 'import-button', 'open-song', 'restart', 'play', 'speed', 'both', 'R', 'L', 'wait-mode', 'retry-mistake-bar', 'backward-chain', 'pass-rate', 'midi-connect', 'settings-button']);
     assert.equal(await run("byId('speed-value').textContent"), '1.00x');
     assert.equal(await run("byId('file-input').accept"), '.mscz,.mxl,.musicxml');
-    assert.equal(await run("byId('open-song').disabled && byId('bookmarks').disabled && byId('bookmark-save').disabled"), true);
     assert.equal(await run("byId('download')"), null);
   });
+
+  await verify('MusicXML のドロップで曲ディレクトリを作り、タイトルをテキストで表示する', async () => {
+    const xml = (await readFile(fixture('fixture-source.musicxml'), 'utf8'))
+      .replace('Fixture Song', '&lt;img src=x&gt; Fixture Song');
+    await drop('drop.musicxml', Buffer.from(xml));
+    await waitFor(loaded, 12000);
+    assert.equal(await run("byId('charts').selectedOptions[0].textContent"), '<img src=x> Fixture Song');
+    assert.equal(await run("byId('charts').disabled || byId('open-song').disabled"), false);
+    assert.equal(await run("document.querySelectorAll('img').length"), 0);
+    assert.ok((await readFile(join(songs, 'drop', 'score.mscz'))).length > 0);
+  });
+  const { chart } = await fetch(url + '/api/songs/drop').then(reply => reply.json());
 
   await verify('「最初から」ボタンと Shift+R で再生を保ったまま先頭へ戻り、R だけなら音を弾く', async () => {
     const backToStart = async action => {
@@ -247,11 +272,10 @@ try {
   await verify('正しい鍵盤は手の色、間違えた鍵盤だけ赤く光る', async () => {
     await run("checked('wait-mode', true); seekTo(0); click('play')");
     await waitFor("state() === 'waiting'");
-    assert.equal(await run('pressAndLook(62)'), 'wrong');
-    assert.equal(await run('pressAndLook(65)'), 'lit');
-    assert.equal(await run('pressAndLook(67)'), 'wrong');
-    assert.equal(await run("frames().then(() => keyColor(64))"), 'idle');
-    for (const pitch of [50, 69]) await run(`midi.send(${pitch}); midi.send(${pitch}, 0)`);
+    assert.equal(await run('pressAndLook(71)'), 'wrong');
+    assert.equal(await run('pressAndLook(48)'), 'lit');
+    assert.equal(await run('pressAndLook(74)'), 'wrong');
+    assert.equal(await run("frames().then(() => keyColor(76))"), 'idle');
     await keyboard('i', 'KeyI');
     await keyboard('i', 'KeyI', 'keyDown', true);
     await waitFor("state() === 'playing'");
@@ -263,7 +287,7 @@ try {
     const lateBy200 = () => run(`(async () => {
       seekTo(-.3); click('play');
       await new Promise(done => setTimeout(done, 500));
-      const color = await pressAndLook(50);
+      const color = await pressAndLook(48);
       click('play');
       return color;
     })()`);
@@ -278,16 +302,16 @@ try {
   await verify('両手モードでもノーツ音（お手本）が鳴り、オフにすると片手伴奏・自分の音だけ切り替えられる', async () => {
     assert.deepEqual(await run('audioOptions'), [{ latencyHint: 'interactive' }]);
     await run("oscillators.length = 0; seekTo(-.07); click('play')");
-    await waitFor("oscillators.some(item => Math.abs(item.hz - 146.832) < .01) && oscillators.some(item => Math.abs(item.hz - 349.228) < .01)");
+    await waitFor("oscillators.some(item => Math.abs(item.hz - 130.813) < .01) && oscillators.some(item => Math.abs(item.hz - 523.251) < .01)");
     await run("click('play'); checked('guide-sound', false)");
-    await run("document.querySelector('[name=hand][value=R]').click(); checked('metronome', true); oscillators.length=0; seekTo(-.07); click('play'); midi.send(50); midi.send(50, 0)");
+    await run("document.querySelector('[name=hand][value=R]').click(); checked('metronome', true); oscillators.length=0; seekTo(-.07); click('play'); midi.send(48); midi.send(48, 0)");
     await waitFor("oscillators.some(item => item.hz === 1320 && item.when > item.context)");
-    await waitFor("oscillators.some(item => Math.abs(item.hz - 146.832) < .01 && item.when - item.context > .015)");
+    await waitFor("oscillators.some(item => Math.abs(item.hz - 130.813) < .01 && item.when - item.context > .015)");
     assert.equal(await run("pianoRhythm.game.judge.events.some(event => event.grade === 'WRONG')"), false);
     assert.equal(await run("byId('accompany').disabled"), false);
     const g4 = "oscillators.some(item => Math.abs(item.hz - 391.995) < .01";
     await run("checked('synth', false); oscillators.length=0; seekTo(-.07); midi.send(67); midi.send(67, 0)");
-    await waitFor("oscillators.some(item => Math.abs(item.hz - 146.832) < .01)");
+    await waitFor("oscillators.some(item => Math.abs(item.hz - 130.813) < .01)");
     assert.equal(await run(g4 + ')'), false);
     await run("checked('synth', true); midi.send(67); midi.send(67, 0)");
     await waitFor(g4 + ' && item.when <= item.context + .001)');
@@ -303,10 +327,11 @@ try {
     const capture = await cdp('Page.captureScreenshot', { format: 'png' });
     await mkdir(dirname(screenshot), { recursive: true });
     await writeFile(screenshot, Buffer.from(capture.data, 'base64'));
-    await run("click('play'); checked('wait-mode', true); seekTo(0); click('play')");
-    for (const pitch of [50, 57]) {
-      await waitFor(`state() === 'waiting' && Math.abs(pos() - ${chart.notes.find(note => note.pitch === pitch && note.hand === 'L').start}) < .01`);
-      await run(`midi.send(${pitch}); midi.send(${pitch}, 0)`);
+    // Seeking before the earlier tests' pre-roll presses drops them from bar 1's pass rate.
+    await run("click('play'); checked('wait-mode', true); seekTo(-.5); click('play')");
+    for (const item of chart.notes.filter(note => note.hand === 'L' && note.start < barEnd)) {
+      await waitFor(`state() === 'waiting' && Math.abs(pos() - ${item.start}) < .01`);
+      await run(`midi.send(${item.pitch}); midi.send(${item.pitch}, 0)`);
     }
     await waitFor(`pos() >= ${barEnd}`, 4000);
     await run("click('play'); checked('wait-mode', false); checked('retry-mistake-bar', false); set('speed', 100); document.querySelector('[name=hand][value=both]').click()");
@@ -315,15 +340,15 @@ try {
   await verify('後ろから練習モードは最終小節から始まり、クリアすると1小節前へ広がる', async () => {
     const lastBar = chart.bars.at(-1);
     const prevBar = chart.bars.at(-2);
-    const lastLeftNotes = chart.notes.filter(note => note.hand === 'L' && note.start >= lastBar.start - 1e-6);
-    await run("document.querySelector('[name=hand][value=L]').click(); checked('wait-mode', true); set('speed', 125); checked('backward-chain', true)");
-    await waitFor("byId('backward-label').textContent === '後ろから 8–8'");
+    const lastRightNotes = chart.notes.filter(note => note.hand === 'R' && note.start >= lastBar.start - 1e-6);
+    await run("document.querySelector('[name=hand][value=R]').click(); checked('wait-mode', true); set('speed', 125); checked('backward-chain', true)");
+    await waitFor(`byId('backward-label').textContent === '後ろから ${lastBar.number}–${lastBar.number}'`);
     await run("click('play')");
-    for (const item of lastLeftNotes) {
+    for (const item of lastRightNotes) {
       await waitFor(`state() === 'waiting' && Math.abs(pos() - ${item.start}) < .01`, 4000);
       await run(`midi.send(${item.pitch}); midi.send(${item.pitch}, 0)`);
     }
-    await waitFor("byId('backward-label').textContent === '後ろから 7–8'", 5000);
+    await waitFor(`byId('backward-label').textContent === '後ろから ${prevBar.number}–${lastBar.number}'`, 5000);
     assert.ok(Math.abs(await run('pos()') - prevBar.start) < .2);
     await run("click('play'); checked('backward-chain', false); checked('wait-mode', false); set('speed', 100); document.querySelector('[name=hand][value=both]').click()");
   });
@@ -334,9 +359,9 @@ try {
     assert.equal(await run('document.documentElement.scrollHeight === 700 && document.documentElement.scrollWidth === 1000'), true);
     await run("checked('wait-mode', true); seekTo(0); click('play')");
     await waitFor("state() === 'waiting'");
-    const point = await run("(() => {const r = byId('roll').getBoundingClientRect(); return {x:r.left + r.width * 17.5 / 52,y:r.bottom - 9};})()");
+    const point = await run("(() => {const r = byId('roll').getBoundingClientRect(); return {x:r.left + r.width * 16.5 / 52,y:r.bottom - 9};})()");
     await cdp('Input.dispatchMouseEvent', { type: 'mousePressed', ...point, button: 'left', clickCount: 1 });
-    assert.equal(await run('frames().then(() => keyColor(50))'), 'lit');
+    assert.equal(await run('frames().then(() => keyColor(48))'), 'lit');
     await cdp('Input.dispatchMouseEvent', { type: 'mouseReleased', ...point, button: 'left', clickCount: 1 });
     assert.equal(await run("state()"), 'waiting');
     await run("click('play'); checked('wait-mode', false)");
@@ -360,32 +385,17 @@ try {
       await clickOn(target);
       await spacePlays();
     }
-    await run("byId('charts').focus(); set('charts', 'ii-v-i', 'change')");
+    await run("byId('charts').focus(); set('charts', 'drop', 'change')");
     assert.equal(await run('document.activeElement === document.body'), true);
     await run("set('speed', 83)");
     assert.equal(await run("byId('speed-value').textContent"), '0.83x');
     await run("set('speed', 100)");
   });
 
-  const drop = (name, bytes) => run(`(() => { const data = new DataTransfer();
-    const bytes = Uint8Array.from(atob(${JSON.stringify(bytes.toString('base64'))}), ch => ch.charCodeAt(0));
-    data.items.add(new File([bytes], ${JSON.stringify(name)}));
-    dispatchEvent(new DragEvent('drop', { dataTransfer: data, cancelable: true, bubbles: true })); })()`);
-
-  await verify('MusicXML のドロップで曲ディレクトリを作り、タイトルをテキストで表示する', async () => {
-    const xml = (await readFile(fixture('fixture-source.musicxml'), 'utf8'))
-      .replace('Fixture Song', '&lt;img src=x&gt; Fixture Song');
-    await drop('drop.musicxml', Buffer.from(xml));
-    await waitFor("byId('charts').value === 'song:drop' && pianoRhythm.game?.chart.id === 'drop'", 12000);
-    assert.equal(await run("byId('charts').selectedOptions[0].textContent"), '<img src=x> Fixture Song');
-    assert.equal(await run("document.querySelectorAll('img').length"), 0);
-    assert.ok((await readFile(join(songs, 'drop', 'score.mscz'))).length > 0);
-  });
-
   await verify('.mscz を保存し、ブックマークをページの再読み込み後に選べる', async () => {
     const original = await readFile(fixture('fixture.mscz'));
     await drop('score.mscz', original);
-    await waitFor("byId('charts').value === 'song:score' && pianoRhythm.game?.chart.id === 'score'");
+    await waitFor("byId('charts').value === 'score' && pianoRhythm.game?.chart.id === 'score'");
     assert.deepEqual(await readFile(join(songs, 'score', 'score.mscz')), original);
     assert.equal(await run("byId('open-song').disabled"), false);
     await run("click('settings-button'); checked('loop-enabled', true); set('loop-start', 3, 'change'); set('loop-end', 4, 'change'); click('bookmark-save')");
@@ -394,7 +404,7 @@ try {
     assert.deepEqual(manifest.bookmarks, [{ name: '小節 4–5', a: { measure: 1, pass: 2 }, b: { measure: 3, pass: 1 } }]);
     await cdp('Page.reload');
     await waitFor(loaded);
-    await run("set('charts', 'song:score', 'change')");
+    await run("set('charts', 'score', 'change')");
     await waitFor("byId('bookmarks').options.length === 2");
     await run("click('settings-button'); set('bookmarks', 0, 'change')");
     assert.deepEqual(await run("[byId('loop-enabled').checked, byId('loop-start').value, byId('loop-end').value]"), [true, '3', '4']);
@@ -433,8 +443,8 @@ MuseScore().convert(source, target)`, join(sandbox, 'edited.musicxml'), editing]
     const rejected = errors.findIndex(error => error.includes('status of 400'));
     assert.notEqual(rejected, -1);
     errors.splice(rejected, 1);
-    await run("set('charts', 'ii-v-i', 'change')");
-    await waitFor("pianoRhythm.game?.chart.id === 'ii-v-i'");
+    await run("set('charts', 'drop', 'change')");
+    await waitFor(loaded);
   });
 
   await verify('判定オフセットは再読み込み後も残る', async () => {

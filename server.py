@@ -6,7 +6,6 @@ import re
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from converter import ConversionError
-from presets import PRESETS
 from songs import MAX_UPLOAD, RevisionConflict, SongNotFound, Songs
 
 
@@ -14,7 +13,6 @@ HOST = "127.0.0.1"
 DEFAULT_PORT = 23741
 ROOT = Path(__file__).resolve().parent
 STATIC = ROOT / "static"
-CHART_PATH = re.compile(r"/api/charts/([a-z0-9-]+)")
 SONG_PATH = re.compile(r"/api/songs/([\w-]+)(?:/(revision|bookmarks|open))?")
 STATIC_PATH = re.compile(r"/static/([a-zA-Z0-9_-]+\.(?:css|mjs|png|svg|ico))")
 
@@ -73,15 +71,7 @@ class GameHandler(BaseHTTPRequestHandler):
         if path == "/api/health":
             self.json(200, {"app": "piano-rhythm"})
         elif path == "/api/charts":
-            presets = [dict({key: chart[key] for key in ("id", "title", "composer", "duration")}, source="preset")
-                       for chart in PRESETS.values()]
-            self.json(200, {"charts": presets + self.server.songs.list()})
-        elif match := CHART_PATH.fullmatch(path):
-            chart = PRESETS.get(match[1])
-            if chart is None:
-                self.error(404, "譜面が見つかりません。")
-            else:
-                self.json(200, chart)
+            self.json(200, {"charts": self.server.songs.list()})
         elif (match := SONG_PATH.fullmatch(path)) and match[2] in (None, "revision"):
             self.song_read(match[1], revision_only=match[2] == "revision")
         elif path == "/":

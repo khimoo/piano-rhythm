@@ -68,22 +68,14 @@ function libraryStatus(status, error = false) {
   ui['library-status'].dataset.error = error;
 }
 
-const songKey = slug => 'song:' + slug;
-const songPath = id => id.startsWith('song:') ? '/api/songs/' + encodeURIComponent(id.slice(5)) : '';
+const songPath = slug => '/api/songs/' + encodeURIComponent(slug);
 
 function listCharts(charts, selected) {
-  const groups = [['preset', '練習曲'], ['song', '曲']];
-  ui.charts.replaceChildren(...groups.flatMap(([source, label]) => {
-    const entries = charts.filter(chart => chart.source === source);
-    if (!entries.length) return [];
-    const group = document.createElement('optgroup');
-    group.label = label;
-    for (const chart of entries) {
-      group.append(new Option(chart.title, source === 'song' ? songKey(chart.id) : chart.id));
-    }
-    return [group];
-  }));
-  if (selected && [...ui.charts.options].some(option => option.value === selected)) ui.charts.value = selected;
+  ui.charts.disabled = !charts.length;
+  ui.charts.replaceChildren(...charts.length
+    ? charts.map(chart => new Option(chart.title, chart.id))
+    : [new Option('曲がありません', '')]);
+  if (selected && charts.some(chart => chart.id === selected)) ui.charts.value = selected;
   return ui.charts.value;
 }
 
@@ -91,22 +83,20 @@ function chartStatus(error) {
   libraryStatus(error || game?.chart.warnings.join(' ') || '', Boolean(error));
 }
 
-async function loadChart(id, imported) {
+async function loadChart(slug, imported) {
   const serial = ++chartRequest;
-  const path = songPath(id);
+  const path = songPath(slug);
   clearTimeout(pollTimer);
   song = undefined;
   showBookmarks();
-  ui['open-song'].disabled = !path;
+  ui['open-song'].disabled = false;
   try {
-    const entry = path ? imported ?? await request(path) : { chart: await request('/api/charts/' + encodeURIComponent(id)) };
-    if (serial !== chartRequest) return;
-    if (path) installSong(path, entry);
-    else installChart(entry.chart);
+    const entry = imported ?? await request(path);
+    if (serial === chartRequest) installSong(path, entry);
   } catch (error) {
     if (serial === chartRequest) chartStatus(error.message);
   } finally {
-    if (path && serial === chartRequest) pollTimer = setTimeout(() => pollSong(path, serial), 1000);
+    if (serial === chartRequest) pollTimer = setTimeout(() => pollSong(path, serial), 1000);
   }
 }
 
@@ -142,7 +132,7 @@ async function importFile(file) {
     const { charts } = await request('/api/charts');
     if (serial !== importRequest) return;
     if (selection === chartRequest) {
-      const selected = listCharts(charts, songKey(entry.chart.id));
+      const selected = listCharts(charts, entry.chart.id);
       await loadChart(selected, entry);
     } else {
       listCharts(charts, ui.charts.value);
@@ -452,7 +442,6 @@ function frame(now) {
   if (game) {
     game.advance(now);
     audio.schedule(game, now);
-    roll.draw(game, now);
     const active = ['playing', 'waiting'].includes(game.transport.state);
     text(ui['play-label'], active ? '一時停止' : '再生');
     text(ui['play-icon'], active ? 'Ⅱ' : '▶');
@@ -464,11 +453,15 @@ function frame(now) {
       text(ui['backward-label'], '後ろから');
     }
   }
+  roll.draw(game, now);
   requestAnimationFrame(frame);
 }
 
 // The browser test seeks and reads the song position through this hook because the UI has no scrubber.
 window.pianoRhythm = { get game() { return game; } };
 requestAnimationFrame(frame);
-request('/api/charts').then(({ charts }) => loadChart(listCharts(charts)))
-  .catch(error => libraryStatus(error.message, true));
+request('/api/charts').then(({ charts }) => {
+  const slug = listCharts(charts);
+  if (slug) loadChart(slug);
+  else libraryStatus('曲がありません。「＋ 開く」かドロップで MuseScore の譜面（.mscz / .mxl / .musicxml）を追加してください。');
+}).catch(error => libraryStatus(error.message, true));

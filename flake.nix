@@ -39,7 +39,7 @@
               appDir="$out/share/piano-rhythm"
               mkdir -p "$appDir" "$out/bin" "$out/share/applications" "$out/share/icons/hicolor/scalable/apps"
 
-              cp -r piano-rhythm server.py converter.py musescore.py presets.py songs.py static "$appDir/"
+              cp -r piano-rhythm server.py converter.py musescore.py songs.py static "$appDir/"
               chmod +x "$appDir/piano-rhythm"
               patchShebangs "$appDir/piano-rhythm"
               makeWrapper "$appDir/piano-rhythm" "$out/bin/piano-rhythm" \

@@ -103,8 +103,7 @@ bar = {number, start, end, num, den, beats, measure, pass}
 
 | メソッドとパス | 内容 |
 |---|---|
-| `GET /api/charts` | 練習曲（`source: "preset"`）と曲ディレクトリ（`source: "song"`）の一覧 |
-| `GET /api/charts/<preset-id>` | 練習曲のチャート（変更なし） |
+| `GET /api/charts` | 曲ディレクトリの一覧 |
 | `GET /api/songs/<slug>` | `{chart, revision, bookmarks, error?}`。`bookmarks` は現在の版へ追従済み |
 | `GET /api/songs/<slug>/revision` | `{revision, error?}`。ホットリロード用の軽い問い合わせ |
 | `PUT /api/songs/<slug>/bookmarks` | 本文 `{revision, bookmarks}`。`revision` が現在と違えば 409 |
@@ -116,7 +115,7 @@ bar = {number, start, end, num, den, beats, measure, pass}
 ### ブラウザ
 
 - 曲を選ぶと `/api/songs/<slug>` を読み込み、1 秒ごとに `revision` を問い合わせる。`revision` が変わったらチャートを読み直し、再生位置（秒）を新しい長さに収めて保ち、A–B ループは選んでいた範囲をアンカーで解決し直す。
-- 設定の「A–B 小節ループ」の下にブックマークの選択、「保存」、「削除」を置く。選ぶと A と B を設定してループを有効にする。練習曲（preset）では無効にする。
+- 設定の「A–B 小節ループ」の下にブックマークの選択、「保存」、「削除」を置く。選ぶと A と B を設定してループを有効にする。
 - 操作バーに「MuseScore で開く」を置く。曲ディレクトリの曲だけで有効。
 - 変換エラーは今のステータス表示に出す。Last-Known-Good で練習は続けられる。
 
