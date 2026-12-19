@@ -1,6 +1,6 @@
 # piano-rhythm v2 設計（評価・改訂版）
 
-最初のたたき台を設計の観点から評価し、構造を改めた。この文書は改訂後の設計と、各判断の根拠を示す。Phase 1 はこの文書の「Phase 1 仕様」に従って実装する。
+最初のたたき台を設計の観点から評価し、構造を改めた。この文書は改訂後の設計と、各判断の根拠を示す。Phase 1 と Phase 2 は、この文書の「Phase 1 仕様」と「Phase 2 仕様」に従って実装した。
 
 ## 要件
 1. 1 曲ごとに原本の `.mscz` を持ち、MuseScore で直接編集・`Ctrl+S` すると練習ソフトへ自動反映される
@@ -47,7 +47,8 @@ $XDG_CACHE_HOME/piano-rhythm/
 | 演奏順の時間軸（チャート） | `score.mscz` の `sha256` から導く純関数 | ディスクとメモリにメモ化する。記憶する状態ではない |
 | ブックマークと基準の指紋列 | `manifest.json`（サーバーが書く） | 読むときは新しい指紋列へ純関数で追従させ、ファイルには書かない |
 | 最後に正しく変換できた版（Last-Known-Good） | サーバープロセスのメモリ（曲ごと） | 保存途中のファイルや壊れたファイルでは、前の版を出し続けてエラーを添える |
-| 再生位置・ループ・移調 | ブラウザの `Practice`（`Transport`） | 変更なし |
+| 再生位置・ループ | ブラウザの `Practice`（`Transport`） | 変更なし |
+| 移調（`TransposeSpec`） | ブラウザの `Practice` | 原本のチャートは `Practice.source` に置き、移調後のチャートは `source` と `TransposeSpec` から導く。Phase 2 を参照 |
 
 `songs/` の場所は `PIANO_RHYTHM_SONGS`、次に書き込み可能ならリポジトリ直下の `songs/`、それ以外は `$XDG_DATA_HOME/piano-rhythm/songs` の順に決める（今の `library/` と同じ規則）。2 台で同期するときは `PIANO_RHYTHM_SONGS` を同期フォルダに向ける。
 
@@ -135,9 +136,43 @@ bar = {number, start, end, num, den, beats, measure, pass}
 ### Nix
 `pkgs.musescore` は `makeWrapper` で `PIANO_RHYTHM_MSCORE` に設定し、利用者のプロファイルには入れない。インストール時のテストは `pkgs.musescore` を入力に足し、サンドボックスで 2 層目も実行できるか試す。実行できなければ 1 層目だけにして理由を残す。
 
-## Phase 2 以降の注意点（改訂）
+## Phase 2 仕様（移調）
 
-- **Phase 2 移調**: `TransposeSpec` の持ち主は `Practice` の 1 つだけにする。チャートの `name` は表記（例 `E♭4`）なので、移調後の綴りは調号から導き、ピッチ番号の足し算だけで作らない。
+### データの形
+
+チャートを `Chart v2` にし、移調に要る表記の情報を足した。
+```text
+keys   = [{time, fifths, mode}]      演奏順。最初は time 0。fifths は実音（−7〜7）
+chords = [{time, root, quality, bass}]
+  root, bass: 綴られた音名（例 E♭）か null。N.C. は root が null で quality が "N.C."
+```
+- `fifths` は MusicXML の `<key><fifths>` と `<mode>` を読む。移調楽器のパートは書かれた調なので、`<transpose><chromatic>` から実音の調に直す。調号の無い楽譜は `{0, major}` にする。調の変化は、テンポと同じく繰り返しの展開に沿って並べる。
+- コード記号は表示用の文字列をやめ、ルート・種類・ベースに分けた。表示する文字列はブラウザで組み立てる。
+- 小節指紋は今までと同じ文字列から作るので、Phase 1 で保存したブックマークはそのまま追従する。
+
+`TransposeSpec = {semitones, steps, fifths}` は 1 つの音程を表す。`semitones` は −12〜12 の整数、`steps` は音名が何文字動くか、`fifths` は調号の変化量。
+- 移調後の調は、主調（`keys[0]`）に `semitones` を足した調のうち、調号が 6 個以下のものにする。6 個ずつで並ぶとき（例: ハ長調から 6 半音）は、元の調がシャープ系か上への移調ならシャープ、それ以外はフラットにする。
+- `steps` と `fifths` はこの主調の組から 1 回だけ決め、曲中のすべての調・音符・コードに同じ音程を当てる。転調した区間も、元の楽譜と同じ関係を保つ。
+
+### 綴り
+- 音符とコードのルート・ベースは、書かれた音名の文字を `steps` だけ動かし、変化記号は移調後のピッチとの差から決める。例: 変ホ長調の `F♯4` を −1 するとニ長調の `E♯4` になり、`F4` にはしない。ピッチの足し算だけで綴りを作ると、調号と合わない綴りになるため。
+- 変化記号が 3 つ以上になるときと、元の表記が無い音（移調楽器のパートなど）は、移調後の調がフラット系ならフラット、それ以外はシャープで綴る。
+
+### 88 鍵の範囲外
+移調で 21〜108 の外に出た音は、オクターブ単位で範囲内に戻す。落とすと旋律が途切れ、判定できない音が残るため。戻した結果、同じ時刻・同じ音高の音と重なったら 1 つにまとめる（1 回の打鍵で 2 つは弾けないため）。戻した音の数はチャートの警告に足し、ステータス表示に出す。
+
+### 持ち主と流れ
+- `Practice` が `source`（サーバーから来たチャート）と `transpose` を持ち、`chart = transposeChart(source, transpose)` を導く。判定（`Judge`）、ピアノロール、お手本音、片手の伴奏音はどれも `game.chart` を読むので、移調はここ 1 か所で全部に効く。MIDI・PC キー・画面の鍵盤は物理的な鍵盤の音高をそのまま送り、移調後のチャートと照らす。
+- `Practice.setTranspose(semitones, atMs)` は時刻を変えないので、小節・A–B ループ・後ろから練習の開始小節・再生速度・判定オフセット・判定する手・Wait の状態は保つ。判定は現在位置から新しい音高で取り直す（`seek` と同じ扱い）。
+- ホットリロードでは、古い `Practice` の `transpose.semitones` を新しい `Practice` に渡す。曲を選び直したときは原調に戻す。移調量は `manifest.json` にも `localStorage` にも保存しない。
+- 移調はブラウザの中だけで行い、サーバーは `score.mscz` を読むだけで書かない。ブックマークは書かれた小節で保存するので、移調とは関係しない。
+
+### 後の Phase との関係
+- **Phase 3 大譜表**: Verovio にも同じ `TransposeSpec` を渡す。`(semitones, steps)` は音程名（例 `(2, 1)` は長 2 度 `M2`、`(3, 2)` は短 3 度 `m3`）と 1 対 1 に対応し、Verovio の `transpose` オプションに渡せる。五線譜の調号は `keys` の `fifths` に `TransposeSpec.fifths` を足したものと一致する。
+- **Phase 4 メディア**: 音声のピッチシフト量は `2^(semitones/12)` で、同じ `TransposeSpec` から取る。
+
+## Phase 3 以降の注意点（改訂）
+
 - **Phase 3 大譜表**: Verovio には書かれたとおりの楽譜を描かせ、繰り返しを展開させない。`renderToTimemap()` は書かれた小節の中の `qstamp`（有理数拍）で使い、チャートの `bar.measure` と小節内の拍位置で対応付ける。演奏順はチャートだけが持つ。MuseScore の MusicXML には安定した音符 ID が無いので、音符の対応は `(measure, 譜表, 拍位置, 音高)` で取る。
 - **Phase 4 メディア**: `syncpoints` は `{measure, pass, beat, media_sec}` で、同じ `measure_hashes` で追従させる。曲の長さが変わった後ろの同期点に `drift_suspect` を立てる考えは残す。
 
@@ -150,6 +185,6 @@ bar = {number, start, end, num, den, beats, measure, pass}
 
 ## 段階
 - **Phase 1**: 曲ディレクトリ、隔離した `mscore -o`、`.mscx` パーサーと `library/` の廃止、「MuseScore で開く」と問い合わせによるホットリロード、追従するブックマークの保存、`flake.nix` への `pkgs.musescore` 追加、2 層テスト
-- **Phase 2**: 非破壊トランスポーズ
+- **Phase 2**: 非破壊トランスポーズ（`Chart v2` の `keys` と分解したコード記号、`Practice` が持つ `TransposeSpec`、操作バーの移調コントロール）
 - **Phase 3**: 横 1 行スクロールの大譜表（Verovio WASM、展開しない描画）
 - **Phase 4**: 音声・動画、HTTP `Range`、`SyncMap` と同期点 UI、`SignalsmithStretch.mjs`、`WaitMediaPolicy`

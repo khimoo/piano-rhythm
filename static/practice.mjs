@@ -1,20 +1,23 @@
 import { Judge, WINDOW_MS, onsetGroups } from './judge.mjs';
 import { Transport, lowerBound } from './timeline.mjs';
+import { transposeChart, transposeSpec } from './transpose.mjs';
 
 export const PREROLL = 1.6;
 const EPSILON = 1e-7;
 
 export class Practice {
-  constructor(chart, atMs = 0) {
-    this.chart = chart;
+  constructor(source, atMs = 0, semitones = 0) {
+    this.source = source;
+    this.transpose = transposeSpec(semitones, source.keys);
+    this.chart = transposeChart(source, this.transpose);
     this.transport = new Transport(atMs);
-    this.judge = new Judge(chart);
-    this.groups = onsetGroups(chart.notes);
+    this.judge = new Judge(this.chart);
+    this.groups = onsetGroups(this.chart.notes);
     this.groupCursor = 0;
     this.waitEnabled = false;
     this.retryMistakeBar = false;
     this.backwardChain = false;
-    this.backwardStartIndex = Math.max(0, chart.bars.length - 1);
+    this.backwardStartIndex = Math.max(0, source.bars.length - 1);
     this.passRate = 0.8;
     this.checkedBarIndex = 0;
     this.loop = null;
@@ -145,6 +148,20 @@ export class Practice {
   setHand(hand, atMs) {
     this.advance(atMs);
     this.judge.hand = hand;
+    this.seek(this.position(atMs), atMs);
+    this.advance(atMs);
+  }
+
+  setTranspose(semitones, atMs) {
+    this.advance(atMs);
+    const spec = transposeSpec(semitones, this.source.keys);
+    if (spec.semitones === this.transpose.semitones) return;
+    const { hand } = this.judge;
+    this.transpose = spec;
+    this.chart = transposeChart(this.source, spec);
+    this.judge = new Judge(this.chart);
+    this.judge.hand = hand;
+    this.groups = onsetGroups(this.chart.notes);
     this.seek(this.position(atMs), atMs);
     this.advance(atMs);
   }

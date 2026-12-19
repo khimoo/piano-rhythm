@@ -143,6 +143,14 @@ def main():
                 if name.endswith(".mscz"):
                     assert score.read_bytes() == source.read_bytes()
                 print("POST /api/songs " + name + " が 200")
+            status, payload = request(port, "/api/songs/fixture")
+            chart = json.loads(payload)["chart"]
+            assert status == 200 and chart["keys"] == [{"time": 0, "fifths": 0, "mode": "major"}], chart["keys"]
+            assert chart["chords"][0]["root"] == "C", chart["chords"]
+            assert (songs / "fixture" / "score.mscz").read_bytes() == (data / "fixture.mscz").read_bytes()
+            status, script = request(port, "/static/transpose.mjs")
+            assert status == 200 and b"transposeChart" in script
+            print("チャートが調号と移調できるコード記号を持ち、移調モジュールを配信し、score.mscz は変わらない")
             second = subprocess.run(command(port), cwd=ROOT, capture_output=True, timeout=5)
             assert second.returncode == 0 and not second.stdout, second
             assert first.poll() is None and request(port, "/api/health")[0] == 200

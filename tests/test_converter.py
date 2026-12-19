@@ -21,7 +21,8 @@ class XmlConversionTests(unittest.TestCase):
                          [(0, 1), (1, 1), (2, 1), (1, 2), (3, 1)])
         self.assertEqual([(note["pitch"], note["hand"]) for note in chart["notes"]],
                          [(48, "L"), (72, "R"), (74, "R"), (76, "R"), (74, "R"), (77, "R")])
-        self.assertEqual(chart["chords"], [{"time": 0, "symbol": "C"}])
+        self.assertEqual(chart["chords"], [{"time": 0, "root": "C", "quality": "", "bass": None}])
+        self.assertEqual(chart["keys"], [{"time": 0, "fifths": 0, "mode": "major"}])
         self.assertEqual(len(set(score.measure_hashes)), 4)
         for fingerprint in score.measure_hashes:
             self.assertRegex(fingerprint, r"^[a-f0-9]{16}$")
@@ -78,7 +79,7 @@ class XmlConversionTests(unittest.TestCase):
         self.assertEqual([(n["pitch"], n["name"], n["hand"]) for n in chart["notes"]],
                          [(60, "C4", "L"), (72, "C5", "R"), (76, "E5", "R"), (46, "A♯2", "L")])
         self.assertEqual(chart["notes"][1]["duration"], 1.25)
-        self.assertEqual(chart["chords"], [{"time": 0, "symbol": "D♭m7/F"}])
+        self.assertEqual(chart["chords"], [{"time": 0, "root": "D♭", "quality": "m7", "bass": "F"}])
         self.assertEqual(chart["tempos"], [{"time": 0, "bpm": 60}, {"time": 1, "bpm": 120}])
         self.assertEqual(chart["bars"], [
             {"number": 0, "start": 0, "end": 1, "num": 4, "den": 4, "beats": [0], "measure": 0, "pass": 1},
@@ -92,6 +93,28 @@ class XmlConversionTests(unittest.TestCase):
                     + note("D", 4).replace("<step>D</step>", "<step>D</step><alter>1</alter>"))
         chart = chart_from_xml("names.musicxml", score)
         self.assertEqual([(n["pitch"], n["name"]) for n in chart["notes"]], [(63, "E♭4"), (63, "D♯4")])
+
+    def test_keys_follow_repeats_and_transposing_parts_report_concert_pitch(self):
+        def key(fifths, mode=None, extra=""):
+            mode = f"<mode>{mode}</mode>" if mode else ""
+            return f"<attributes>{extra}<key><fifths>{fifths}</fifths>{mode}</key></attributes>"
+
+        score = xml(
+            key(-3, "minor") + '<barline location="left"><repeat direction="forward"/></barline>' + note("C"),
+            key(2) + note("D") + '<barline><repeat direction="backward"/></barline>',
+            '<harmony><kind>none</kind></harmony>' + note("E"),
+        )
+        chart = chart_from_xml("keys.musicxml", score)
+        self.assertEqual([(k["time"], k["fifths"], k["mode"]) for k in chart["keys"]],
+                         [(0, -3, "minor"), (2, 2, "major"), (4, -3, "minor"), (6, 2, "major")])
+        self.assertEqual(chart["chords"], [{"time": 8, "root": None, "quality": "N.C.", "bass": None}])
+
+        clarinet = chart_from_xml("clarinet.musicxml", xml(
+            key(2).replace("<key>", "<transpose><diatonic>-1</diatonic><chromatic>-2</chromatic>"
+                           "</transpose><key>") + note("D")))
+        self.assertEqual(clarinet["keys"], [{"time": 0, "fifths": 0, "mode": "major"}])
+        unkeyed = chart_from_xml("plain.musicxml", BASIC_XML)
+        self.assertEqual(unkeyed["keys"], [{"time": 0, "fifths": 0, "mode": "major"}])
 
     def test_repeats_first_and_second_endings_and_jump_warning(self):
         score = xml(

@@ -22,6 +22,11 @@
       <input id="speed" type="range" min="25" max="125" step="1" value="100" aria-label="再生速度">
       <output id="speed-value" for="speed">1.00x</output>
     </label>
+    <div class="transpose" role="group" aria-label="移調">
+      <button id="transpose-down" type="button" title="半音下げる" aria-label="半音下げる" disabled>−</button>
+      <button id="transpose-reset" type="button" title="移調（半音）" disabled>±0</button>
+      <button id="transpose-up" type="button" title="半音上げる" aria-label="半音上げる" disabled>＋</button>
+    </div>
     <div class="hands" role="radiogroup" aria-label="手">
       <label><input type="radio" name="hand" value="both" checked><span>両手</span></label>
       <label><input type="radio" name="hand" value="R"><span>右</span></label>

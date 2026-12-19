@@ -1,9 +1,12 @@
-"""Chart v1 is the shared wire format.
+"""Chart v2 is the shared wire format.
 
 Notes are sorted by (start, pitch), with pitch, name (spelled as in the score,
 such as E♭4), start, duration, velocity (1–127), and hand (R or L).
 Bars have number, start, end, beats, num, den, measure, and pass.
-Chords have time and symbol. Tempos have time and bpm. All times are in seconds.
+Chords have time, root and bass (spelled pitch classes such as E♭, or null),
+and quality (such as m7; N.C. has no root). Keys have time, fifths (concert
+pitch, −7 to 7), and mode; the first key is at time 0. Tempos have time and bpm.
+All times are in seconds.
 Metadata includes version, id, title, composer, duration, and warnings.
 """
 
@@ -25,6 +28,7 @@ MAX_XML = 32 * 1024 * 1024
 MAX_BARS = 20000
 MAX_NOTES = 200000
 DEFAULT_TEMPO = 500000
+DEFAULT_KEY = (0, "major")
 PITCH_CLASSES = dict(zip("CDEFGAB", (0, 2, 4, 5, 7, 9, 11)))
 SHARP_NAMES = ("C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "A♯", "B")
 ACCIDENTALS = {0: "", 1: "♯", -1: "♭", 2: "𝄪", -2: "𝄫"}
@@ -92,6 +96,7 @@ class Score:
     bars: list = field(default_factory=list)
     chords: dict = field(default_factory=dict)
     tempos: dict = field(default_factory=lambda: {0: DEFAULT_TEMPO})
+    keys: dict = field(default_factory=lambda: {0: DEFAULT_KEY})
     warnings: set = field(default_factory=set)
     title: str = ""
     composer: str = ""
@@ -135,12 +140,17 @@ def score_chart(score, chart_id, fallback_title):
                          beats=[clock.to_seconds(pos) for pos in beat_positions],
                          measure=bar.measure,
                          **{"pass": bar.pass_number}))
+    keys = []
+    for pos, (fifths, mode) in sorted(score.keys.items()):
+        if pos <= score.end and (not keys or (keys[-1]["fifths"], keys[-1]["mode"]) != (fifths, mode)):
+            keys.append(dict(time=clock.to_seconds(pos), fifths=fifths, mode=mode))
     return dict(
-        version=1, id=chart_id, title=(score.title or fallback_title)[:250],
+        version=2, id=chart_id, title=(score.title or fallback_title)[:250],
         composer=score.composer[:250], duration=clock.to_seconds(score.end),
         notes=notes, bars=bars, warnings=sorted(score.warnings),
-        chords=[dict(time=clock.to_seconds(pos), symbol=symbol)
-                for pos, symbol in sorted(score.chords.items()) if 0 <= pos <= score.end],
+        chords=[dict(time=clock.to_seconds(pos), root=chord.root, quality=chord.quality, bass=chord.bass)
+                for pos, chord in sorted(score.chords.items()) if 0 <= pos <= score.end],
+        keys=keys,
         tempos=[dict(time=t, bpm=60000000 / value)
                 for pos, t, value in zip(clock.positions, clock.seconds, clock.values)
                 if pos <= score.end],
@@ -247,26 +257,45 @@ def direction_tempo(node):
     return None
 
 
-def chord_symbol(node):
+@dataclass(frozen=True)
+class Chord:
+    root: str | None
+    quality: str
+    bass: str | None = None
+
+    @property
+    def symbol(self):
+        return (self.root or "") + self.quality + ("/" + self.bass if self.bass else "")
+
+
+def read_chord(node):
     def name(which):
         step = node.findtext(f"{which}/{which}-step")
         if not step:
-            return ""
+            return None
         alter = Fraction(node.findtext(f"{which}/{which}-alter", "0"))
         return step + ACCIDENTALS.get(alter, f"({alter})")
 
     kind = node.find("kind")
     quality = (kind.text or "").strip() if kind is not None else "major"
-    root = name("root")
     if quality == "none":
-        return "N.C."
+        return Chord(None, "N.C.")
+    root = name("root")
     if not root:
-        return ""
-    bass = name("bass")
+        return None
     suffix = CHORD_SUFFIX.get(quality, quality)
     if quality == "other" and kind.get("text"):
         suffix = kind.get("text")
-    return root + suffix + ("/" + bass if bass else "")
+    return Chord(root, suffix, name("bass"))
+
+
+def read_key(node, transposition):
+    fifths = node.findtext("fifths")
+    if fifths is None or node.get("number", "1") != "1":
+        return None
+    # A transposing part writes its key in written pitch; 7 is its own inverse modulo 12.
+    concert = int(fifths) + (7 * int(transposition) + 6) % 12 - 6
+    return concert, (node.findtext("mode") or "major").strip()
 
 
 @dataclass
@@ -286,6 +315,7 @@ class Measure:
     notes: list = field(default_factory=list)
     tempos: dict = field(default_factory=dict)
     chords: list = field(default_factory=list)
+    keys: dict = field(default_factory=dict)
     barlines: list = field(default_factory=list)
     written_notes: list = field(default_factory=list)
 
@@ -293,7 +323,7 @@ class Measure:
 def measure_hash(row):
     parts = [
         (part.meter.num, part.meter.den, sorted(part.written_notes),
-         sorted((str(position), symbol) for position, symbol in part.chords))
+         sorted((str(position), chord.symbol) for position, chord in part.chords))
         for part in row
     ]
     return sha256(json.dumps(parts, separators=(",", ":")).encode()).hexdigest()[:16]
@@ -324,6 +354,9 @@ def read_part(part, warnings):
                     staff = int(change.get("number", "0"))
                     transpositions[staff] = (Fraction(change.findtext("chromatic", "0")) +
                                              12 * int(change.findtext("octave-change", "0")))
+                for node in event.findall("key"):
+                    if key := read_key(node, transpositions.get(1, transpositions[0])):
+                        measure.keys[cursor] = key
                 continue
             if event.tag in ("backup", "forward"):
                 length = Fraction(event.findtext("duration", "0")) / divisions
@@ -336,9 +369,8 @@ def read_part(part, warnings):
             if event.tag in ("direction", "sound", "harmony"):
                 position = max(Fraction(0), cursor + Fraction(event.findtext("offset", "0")) / divisions)
                 if event.tag == "harmony":
-                    symbol = chord_symbol(event)
-                    if symbol:
-                        measure.chords.append((position, symbol))
+                    if chord := read_chord(event):
+                        measure.chords.append((position, chord))
                     continue
                 sound = event if event.tag == "sound" else event.find("sound")
                 words = " ".join(text.text or "" for text in event.findall("direction-type/words"))
@@ -469,17 +501,21 @@ def parse_xml(root):
         right, left = sorted(single_parts, key=mean, reverse=True)
         part_hands = {right: "R", left: "L"}
 
-    incoming_tempos = []
-    row_tempos = []
-    tempo = DEFAULT_TEMPO
-    for row in rows:
-        changes = {}
-        for measure in reversed(row):
-            changes.update(measure.tempos)
-        incoming_tempos.append(tempo)
-        row_tempos.append(changes)
-        if changes:
-            tempo = changes[max(changes)]
+    def carried(field, initial):
+        incoming, per_row = [], []
+        value = initial
+        for row in rows:
+            changes = {}
+            for measure in reversed(row):
+                changes.update(getattr(measure, field))
+            incoming.append(value)
+            per_row.append(changes)
+            if changes:
+                value = changes[max(changes)]
+        return incoming, per_row
+
+    incoming_tempos, row_tempos = carried("tempos", DEFAULT_TEMPO)
+    incoming_keys, row_keys = carried("keys", DEFAULT_KEY)
 
     order = repeat_order(rows)
     expanded = order != list(range(len(rows)))
@@ -493,6 +529,7 @@ def parse_xml(root):
         if i < previous:
             ties.clear()
             score.tempos[positions] = incoming_tempos[i]
+            score.keys[positions] = incoming_keys[i]
         previous = i
         actual = max(measure.length for measure in rows[i])
         nominal = first.meter.length
@@ -509,8 +546,9 @@ def parse_xml(root):
         score.bars.append(Bar(number, positions, positions + length, first.meter,
                               measure=i, pass_number=passes[i]))
         score.tempos.update({positions + pos: bpm for pos, bpm in row_tempos[i].items()})
+        score.keys.update({positions + pos: key for pos, key in row_keys[i].items()})
         for measure in reversed(rows[i]):
-            score.chords.update({positions + pos: symbol for pos, symbol in measure.chords})
+            score.chords.update({positions + pos: chord for pos, chord in measure.chords})
         for part_index, (part, multi_staff) in enumerate(parts):
             if i >= len(part):
                 continue

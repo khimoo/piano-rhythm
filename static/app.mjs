@@ -3,10 +3,12 @@ import { Input, MidiInput, OCTAVE_RANGE, editable, pcPitch } from './input.mjs';
 import { judgeOffset } from './judge.mjs';
 import { Practice, PREROLL } from './practice.mjs';
 import { Roll } from './renderer.mjs';
+import { TRANSPOSE_LIMIT, keyName } from './transpose.mjs';
 
 const $ = id => document.getElementById(id);
 const offsetKey = 'piano-rhythm:judge-offset';
-const signedMs = ms => (ms > 0 ? '+' : ms < 0 ? '−' : '±') + Math.abs(ms) + ' ms';
+const signed = value => (value > 0 ? '+' : value < 0 ? '−' : '±') + Math.abs(value);
+const signedMs = ms => signed(ms) + ' ms';
 const rateLabel = rate => rate.toFixed(2) + 'x';
 const text = (node, value) => {
   if (node.textContent !== value) node.textContent = value;
@@ -17,6 +19,7 @@ const ui = Object.fromEntries([
   'speed', 'speed-value', 'loop-enabled', 'loop-start', 'loop-end', 'retry-mistake-bar', 'backward-chain',
   'backward-label', 'pass-rate', 'wait-mode', 'guide-sound', 'accompany', 'synth', 'metronome',
   'judge-offset', 'judge-offset-value', 'settings', 'open-song', 'bookmarks', 'bookmark-save', 'bookmark-delete',
+  'transpose-down', 'transpose-reset', 'transpose-up',
 ].map(id => [id, $(id)]));
 
 let game;
@@ -213,7 +216,8 @@ function installSong(path, entry, reload = false) {
   const selectedBookmark = reload ? song.bookmarks[selected] : undefined;
   const bookmark = selectedBookmark && entry.bookmarks[selected]?.name === selectedBookmark.name
     ? entry.bookmarks[selected] : undefined;
-  const resume = reload ? { position: game.position(now), state: game.transport.state, range: bookmark ?? loopAnchors() } : null;
+  const resume = reload ? { position: game.position(now), state: game.transport.state, range: bookmark ?? loopAnchors(),
+    semitones: game.transpose.semitones } : null;
   song = { path, revision: entry.revision, bookmarks: entry.bookmarks, error: entry.error, saving: false };
   if (ui.charts.selectedOptions[0]) text(ui.charts.selectedOptions[0], entry.chart.title);
   installChart(entry.chart, resume, now);
@@ -223,14 +227,14 @@ function installSong(path, entry, reload = false) {
 
 function installChart(chart, resume, now = performance.now()) {
   input.clear();
-  game = new Practice(chart, now);
+  game = new Practice(chart, now, resume?.semitones);
   game.setRate(requestedRate, now);
   game.setWait(ui['wait-mode'].checked, now);
   game.setRetryMistakeBar(ui['retry-mistake-bar'].checked, now);
   game.setPassRate(Number(ui['pass-rate'].value) / 100, now);
   game.judge.hand = document.querySelector('input[name=hand]:checked').value;
   game.inputOffsetMs = inputOffsetMs;
-  roll.setChart(chart);
+  showTranspose();
   chartStatus();
   for (const name of ['loop-start', 'loop-end']) {
     ui[name].replaceChildren(...chart.bars.map((bar, index) => new Option(String(bar.number), index)));
@@ -279,6 +283,24 @@ function togglePlay() {
 function restart() {
   if (!game) return;
   game.seek(game.restartPosition(), performance.now());
+}
+
+function showTranspose() {
+  const { semitones } = game.transpose;
+  const from = keyName(game.source.keys[0]);
+  const to = keyName(game.chart.keys[0]);
+  text(ui['transpose-reset'], `${signed(semitones)} ${to}`);
+  ui['transpose-reset'].title = semitones ? `移調 ${from} → ${to}（クリックで原調に戻す）` : `原調 ${from}`;
+  ui['transpose-reset'].disabled = !semitones;
+  ui['transpose-down'].disabled = semitones <= -TRANSPOSE_LIMIT;
+  ui['transpose-up'].disabled = semitones >= TRANSPOSE_LIMIT;
+}
+
+function transpose(semitones) {
+  if (!game) return;
+  game.setTranspose(semitones, performance.now());
+  showTranspose();
+  chartStatus(song?.error);
 }
 
 function setInputOffset(value, save) {
@@ -351,6 +373,9 @@ window.addEventListener('drop', event => {
 });
 
 ui.play.addEventListener('click', togglePlay);
+ui['transpose-down'].addEventListener('click', () => transpose(game.transpose.semitones - 1));
+ui['transpose-up'].addEventListener('click', () => transpose(game.transpose.semitones + 1));
+ui['transpose-reset'].addEventListener('click', () => transpose(0));
 ui.restart.addEventListener('click', restart);
 ui.settings.addEventListener('beforetoggle', event => {
   if (event.newState === 'open') ui.settings.style.top = ui.settings.previousElementSibling.getBoundingClientRect().bottom + 4 + 'px';

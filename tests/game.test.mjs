@@ -4,6 +4,7 @@ import { midiTime } from '../static/input.mjs';
 import { judgeOffset } from '../static/judge.mjs';
 import { Practice } from '../static/practice.mjs';
 import { locate, Transport } from '../static/timeline.mjs';
+import { chordSymbol, keyName, transposeChart, transposeSpec } from '../static/transpose.mjs';
 
 const note = (start, pitch, hand = 'R') => ({ start, pitch, hand, velocity: 90, duration: .12 });
 const chart = (...notes) => ({ notes, duration: 5, bars: [] });
@@ -198,4 +199,91 @@ test('backwardChain starts from the last bar and expands backward by 1 bar on ea
   assert.equal(press(game, 64, 12500).grade, 'HIT');
   game.advance(14000);
   assert.equal(game.transport.state, 'paused');
+});
+
+const spelled = (start, pitch, name, hand = 'R') => ({ ...note(start, pitch, hand), name });
+const keyed = (fifths, mode = 'major') => [{ time: 0, fifths, mode }];
+const transposed = (song, semitones) => transposeChart(song, transposeSpec(semitones, song.keys));
+
+test('transposition picks the target key with fewer accidentals and stays within ±12', () => {
+  const target = (semitones, fifths, mode) => keyName(transposed({ notes: [], keys: keyed(fifths, mode) }, semitones).keys[0]);
+  assert.equal(target(1, 0), 'D♭');
+  assert.equal(target(-1, 0), 'B');
+  assert.equal(target(6, 0), 'F♯');
+  assert.equal(target(-6, 0), 'G♭');
+  assert.equal(target(3, -3), 'G♭');
+  assert.equal(target(2, 0, 'minor'), 'Bm');
+  assert.equal(target(-4, -3, 'minor'), 'G♯m');
+  assert.equal(transposeSpec(40).semitones, 12);
+  assert.equal(transposeSpec(-40).semitones, -12);
+  assert.equal(transposeSpec('x').semitones, 0);
+});
+
+test('transposed names follow the interval, so letters move with the key and chords keep their bass', () => {
+  const song = {
+    notes: [spelled(0, 63, 'E♭4'), spelled(0, 66, 'F♯4'), spelled(1, 61, '')],
+    chords: [{ time: 0, root: 'E♭', quality: 'm7', bass: 'B♭' }, { time: 1, root: null, quality: 'N.C.', bass: null }],
+    keys: keyed(-3), warnings: [], duration: 2, bars: [],
+  };
+  const before = structuredClone(song);
+  const up = transposed(song, 2);
+  assert.deepEqual(up.notes.map(item => [item.pitch, item.name]), [[65, 'F4'], [68, 'G♯4'], [63, 'E♭4']]);
+  assert.deepEqual(up.chords.map(chordSymbol), ['Fm7/C', 'N.C.']);
+  assert.equal(keyName(up.keys[0]), 'F');
+  const down = transposed(song, -1);
+  assert.deepEqual(down.notes.map(item => item.name), ['D4', 'E♯4', 'C4']);
+  assert.deepEqual(down.chords.map(chordSymbol), ['Dm7/A', 'N.C.']);
+  assert.deepEqual(song, before);
+  assert.equal(transposed(song, 0), song);
+});
+
+test('notes moved past the 88 keys fold by octaves and never stack on an existing note', () => {
+  const song = { notes: [spelled(0, 105, 'A7'), spelled(0, 93, 'A6'), spelled(1, 22, 'B♭0')], keys: keyed(0), warnings: [] };
+  const up = transposed(song, 12);
+  assert.deepEqual(up.notes.map(item => [item.start, item.pitch, item.name]), [[0, 105, 'A7'], [1, 34, 'B♭1']]);
+  const down = transposed(song, -2);
+  assert.deepEqual(down.notes.map(item => [item.pitch, item.name]), [[91, 'G6'], [103, 'G7'], [32, 'A♭1']]);
+  assert.match(down.warnings[0], /1 音をオクターブ移しました/);
+  for (const item of [...up.notes, ...down.notes]) assert.ok(item.pitch >= 21 && item.pitch <= 108);
+});
+
+test('practice judges the transposed pitches and keeps position, loop, hand and wait across a key change', () => {
+  const song = { notes: [spelled(1, 60, 'C4'), spelled(1, 48, 'C3', 'L'), spelled(2, 108, 'C8')],
+    keys: keyed(0), duration: 3, bars };
+  const game = new Practice(song, 0, 2);
+  assert.equal(game.source, song);
+  assert.equal(keyName(game.chart.keys[0]), 'D');
+  game.setHand('R', 0);
+  game.setLoop({ start: 0, end: 3 }, 0);
+  game.setWait(true, 0);
+  game.seek(0, 0);
+  game.play(0);
+  game.advance(1100);
+  assert.equal(game.transport.state, 'waiting');
+  game.setTranspose(-3, 1500);
+  assert.equal(game.transpose.semitones, -3);
+  assert.equal(game.transport.state, 'waiting');
+  assert.equal(game.position(1500), 1);
+  assert.equal(game.judge.hand, 'R');
+  assert.deepEqual(game.loop, { start: 0, end: 3 });
+  assert.equal(press(game, 60, 1600).grade, 'WRONG');
+  assert.equal(press(game, 57, 1700).grade, 'HIT');
+  assert.equal(game.transport.state, 'playing');
+  game.setTranspose(1, 1800);
+  assert.equal(game.chart.notes.find(item => item.start === 2).pitch, 97);
+  game.advance(2700);
+  assert.equal(press(game, 97, 2700).grade, 'HIT');
+  assert.equal(game.source.notes[2].pitch, 108);
+});
+
+test('transposing keeps the backward-chain start and the bar under retry', () => {
+  const game = new Practice({ notes: [note(.5, 60), note(2.5, 62)], duration: 4, bars, keys: keyed(0) }, 0);
+  game.setBackwardChain(true, 0);
+  game.setTranspose(5, 0);
+  assert.equal(game.backwardStartIndex, 1);
+  assert.equal(game.position(0), 2);
+  game.play(0);
+  assert.equal(press(game, 67, 500).grade, 'HIT');
+  game.advance(2000);
+  assert.equal(game.backwardStartIndex, 0);
 });

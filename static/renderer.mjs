@@ -1,5 +1,6 @@
 import { lowerBound } from './timeline.mjs';
 import { pcLabels } from './input.mjs';
+import { chordSymbol } from './transpose.mjs';
 
 const NAMES = ['C', 'C♯', 'D', 'D♯', 'E', 'F', 'F♯', 'G', 'G♯', 'A', 'A♯', 'B'];
 const BLACK = new Set([1, 3, 6, 8, 10]);
@@ -76,8 +77,6 @@ export class Roll {
       latestEnd = Math.max(latestEnd, note.start + note.duration);
       return latestEnd;
     });
-    this.wrong.clear();
-    this.lit.clear();
   }
 
   setOctave(octave) {
@@ -106,6 +105,7 @@ export class Roll {
     ctx.clearRect(0, 0, width, height);
     ctx.fillStyle = this.background;
     ctx.fillRect(0, 0, width, judgeY);
+    if (game && game.chart !== this.chart) this.setChart(game.chart);
     if (game) this.notes(game, now);
     ctx.fillStyle = '#66ddf5';
     ctx.shadowBlur = 12;
@@ -193,15 +193,16 @@ export class Roll {
       const chord = chords[i];
       const y = yAt(chord.time);
       if (y < 17 || y > judgeY) continue;
+      const symbol = chordSymbol(chord);
       ctx.font = '600 11px ' + UI_FONT;
-      const w = ctx.measureText(chord.symbol).width + 14;
+      const w = ctx.measureText(symbol).width + 14;
       const x = width - w - 9;
       ctx.fillStyle = '#14273be8';
       ctx.beginPath();
       ctx.roundRect(x, y - 17, w, 16, 3);
       ctx.fill();
       ctx.fillStyle = '#9de8f1';
-      ctx.fillText(chord.symbol, x + 7, y - 9);
+      ctx.fillText(symbol, x + 7, y - 9);
     }
   }
 
