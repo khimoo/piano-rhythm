@@ -4,7 +4,7 @@ import { midiTime } from '../static/input.mjs';
 import { judgeOffset } from '../static/judge.mjs';
 import { Practice } from '../static/practice.mjs';
 import { locate, Transport } from '../static/timeline.mjs';
-import { chordSymbol, keyName, transposeChart, transposeSpec } from '../static/transpose.mjs';
+import { chordSymbol, transposeChart, transposeSpec } from '../static/transpose.mjs';
 
 const note = (start, pitch, hand = 'R') => ({ start, pitch, hand, velocity: 90, duration: .12 });
 const chart = (...notes) => ({ notes, duration: 5, bars: [] });
@@ -206,14 +206,14 @@ const keyed = (fifths, mode = 'major') => [{ time: 0, fifths, mode }];
 const transposed = (song, semitones) => transposeChart(song, transposeSpec(semitones, song.keys));
 
 test('transposition picks the target key with fewer accidentals and stays within ±12', () => {
-  const target = (semitones, fifths, mode) => keyName(transposed({ notes: [], keys: keyed(fifths, mode) }, semitones).keys[0]);
-  assert.equal(target(1, 0), 'D♭');
-  assert.equal(target(-1, 0), 'B');
-  assert.equal(target(6, 0), 'F♯');
-  assert.equal(target(-6, 0), 'G♭');
-  assert.equal(target(3, -3), 'G♭');
-  assert.equal(target(2, 0, 'minor'), 'Bm');
-  assert.equal(target(-4, -3, 'minor'), 'G♯m');
+  const target = (semitones, fifths, mode) => transposed({ notes: [], keys: keyed(fifths, mode) }, semitones).keys[0].fifths;
+  assert.equal(target(1, 0), -5);
+  assert.equal(target(-1, 0), 5);
+  assert.equal(target(6, 0), 6);
+  assert.equal(target(-6, 0), -6);
+  assert.equal(target(3, -3), -6);
+  assert.equal(target(2, 0, 'minor'), 2);
+  assert.equal(target(-4, -3, 'minor'), 5);
   assert.equal(transposeSpec(40).semitones, 12);
   assert.equal(transposeSpec(-40).semitones, -12);
   assert.equal(transposeSpec('x').semitones, 0);
@@ -229,7 +229,7 @@ test('transposed names follow the interval, so letters move with the key and cho
   const up = transposed(song, 2);
   assert.deepEqual(up.notes.map(item => [item.pitch, item.name]), [[65, 'F4'], [68, 'G♯4'], [63, 'E♭4']]);
   assert.deepEqual(up.chords.map(chordSymbol), ['Fm7/C', 'N.C.']);
-  assert.equal(keyName(up.keys[0]), 'F');
+  assert.equal(up.keys[0].fifths, -1);
   const down = transposed(song, -1);
   assert.deepEqual(down.notes.map(item => item.name), ['D4', 'E♯4', 'C4']);
   assert.deepEqual(down.chords.map(chordSymbol), ['Dm7/A', 'N.C.']);
@@ -252,7 +252,7 @@ test('practice judges the transposed pitches and keeps position, loop, hand and 
     keys: keyed(0), duration: 3, bars };
   const game = new Practice(song, 0, 2);
   assert.equal(game.source, song);
-  assert.equal(keyName(game.chart.keys[0]), 'D');
+  assert.equal(game.chart.keys[0].fifths, 2);
   game.setHand('R', 0);
   game.setLoop({ start: 0, end: 3 }, 0);
   game.setWait(true, 0);

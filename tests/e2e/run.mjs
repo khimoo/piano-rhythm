@@ -283,10 +283,10 @@ try {
     await run("checked('wait-mode', false); click('play')");
   });
 
-  await verify('移調すると判定・お手本音・コード・調表示がそろって動き、±12 で止まり、リセットで原調に戻る', async () => {
-    assert.equal(await run("byId('transpose-reset').textContent"), '±0 C');
+  await verify('移調すると判定・お手本音・コード・移調量の表示がそろって動き、±12 で止まり、リセットで原調に戻る', async () => {
+    assert.equal(await run("byId('transpose-reset').textContent"), '±0');
     await run("click('transpose-up'); click('transpose-up')");
-    assert.equal(await run("byId('transpose-reset').textContent"), '+2 D');
+    assert.equal(await run("byId('transpose-reset').textContent"), '+2');
     assert.deepEqual(await run('pianoRhythm.game.chart.notes.map(note => note.pitch)'), chart.notes.map(note => note.pitch + 2));
     assert.deepEqual(await run('pianoRhythm.game.chart.chords.map(chord => chord.root)'), ['D']);
     await run("checked('wait-mode', true); seekTo(0); click('play')");
@@ -298,10 +298,10 @@ try {
     assert.equal(await run("oscillators.some(item => Math.abs(item.hz - 130.813) < .01)"), false);
     await run("click('play')");
     for (let i = 0; i < 16; i++) await run("byId('transpose-down').disabled || click('transpose-down')");
-    assert.equal(await run("byId('transpose-reset').textContent"), '−12 C');
+    assert.equal(await run("byId('transpose-reset').textContent"), '−12');
     assert.equal(await run("byId('transpose-down').disabled && !byId('transpose-up').disabled"), true);
     await run("click('transpose-reset')");
-    assert.equal(await run("byId('transpose-reset').textContent + byId('transpose-reset').disabled"), '±0 Ctrue');
+    assert.equal(await run("byId('transpose-reset').textContent + byId('transpose-reset').disabled"), '±0true');
     assert.deepEqual(await run('pianoRhythm.game.chart.notes.map(note => note.pitch)'), chart.notes.map(note => note.pitch));
   });
 
@@ -454,7 +454,7 @@ MuseScore().convert(source, target)`, join(sandbox, 'edited.musicxml'), editing]
     assert.equal(await run('pos()'), 7);
     assert.ok(await run('pianoRhythm.game.source.notes.some(note => note.pitch === 79)'));
     assert.ok(await run('pianoRhythm.game.chart.notes.some(note => note.pitch === 81)'));
-    assert.equal(await run("byId('transpose-reset').textContent"), '+2 D');
+    assert.equal(await run("byId('transpose-reset').textContent"), '+2');
     await run("click('transpose-reset')");
     assert.deepEqual(await run("[byId('loop-enabled').checked, byId('loop-start').value, byId('loop-end').value]"), [true, '4', '5']);
     await run("click('bookmark-delete')");

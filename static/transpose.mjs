@@ -23,11 +23,6 @@ export function transposeSpec(semitones, keys = []) {
   return { semitones: shift, steps, fifths: to - from };
 }
 
-export function keyName({ fifths, mode }) {
-  const tonic = mode === 'minor' ? fifths + 3 : fifths;
-  return LETTERS[mod(4 * tonic, 7)] + ACCIDENTALS[Math.floor((tonic + 1) / 7)] + (mode === 'minor' ? 'm' : '');
-}
-
 export const chordSymbol = chord => (chord.root ?? '') + chord.quality + (chord.bass ? '/' + chord.bass : '');
 
 function parse(name) {

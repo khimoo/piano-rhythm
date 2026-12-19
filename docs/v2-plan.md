@@ -164,6 +164,7 @@ chords = [{time, root, quality, bass}]
 ### 持ち主と流れ
 - `Practice` が `source`（サーバーから来たチャート）と `transpose` を持ち、`chart = transposeChart(source, transpose)` を導く。判定（`Judge`）、ピアノロール、お手本音、片手の伴奏音はどれも `game.chart` を読むので、移調はここ 1 か所で全部に効く。MIDI・PC キー・画面の鍵盤は物理的な鍵盤の音高をそのまま送り、移調後のチャートと照らす。
 - `Practice.setTranspose(semitones, atMs)` は時刻を変えないので、小節・A–B ループ・後ろから練習の開始小節・再生速度・判定オフセット・判定する手・Wait の状態は保つ。判定は現在位置から新しい音高で取り直す（`seek` と同じ扱い）。
+- 操作バーには移調量（`+2`、`−3`、`±0`）だけを出し、調名は出さない。調号の無い曲や転調する曲で、主調の名前が誤解を招くため。
 - ホットリロードでは、古い `Practice` の `transpose.semitones` を新しい `Practice` に渡す。曲を選び直したときは原調に戻す。移調量は `manifest.json` にも `localStorage` にも保存しない。
 - 移調はブラウザの中だけで行い、サーバーは `score.mscz` を読むだけで書かない。ブックマークは書かれた小節で保存するので、移調とは関係しない。
 

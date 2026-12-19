@@ -3,7 +3,7 @@ import { Input, MidiInput, OCTAVE_RANGE, editable, pcPitch } from './input.mjs';
 import { judgeOffset } from './judge.mjs';
 import { Practice, PREROLL } from './practice.mjs';
 import { Roll } from './renderer.mjs';
-import { TRANSPOSE_LIMIT, keyName } from './transpose.mjs';
+import { TRANSPOSE_LIMIT } from './transpose.mjs';
 
 const $ = id => document.getElementById(id);
 const offsetKey = 'piano-rhythm:judge-offset';
@@ -287,10 +287,8 @@ function restart() {
 
 function showTranspose() {
   const { semitones } = game.transpose;
-  const from = keyName(game.source.keys[0]);
-  const to = keyName(game.chart.keys[0]);
-  text(ui['transpose-reset'], `${signed(semitones)} ${to}`);
-  ui['transpose-reset'].title = semitones ? `移調 ${from} → ${to}（クリックで原調に戻す）` : `原調 ${from}`;
+  text(ui['transpose-reset'], signed(semitones));
+  ui['transpose-reset'].title = semitones ? '移調（半音）。クリックで原調に戻す' : '移調（半音）';
   ui['transpose-reset'].disabled = !semitones;
   ui['transpose-down'].disabled = semitones <= -TRANSPOSE_LIMIT;
   ui['transpose-up'].disabled = semitones >= TRANSPOSE_LIMIT;

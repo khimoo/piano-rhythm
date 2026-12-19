@@ -80,7 +80,7 @@ body.dragging .drop-zone { outline: 2px solid var(--cyan); background: #24485a; 
 .transpose button:first-child { border-radius: 6px 0 0 6px; }
 .transpose button:last-child { border-radius: 0 6px 6px 0; }
 .transpose button + button { margin-left: -1px; }
-#transpose-reset { min-width: 54px; color: var(--cyan); font: 11px var(--mono); }
+#transpose-reset { min-width: 36px; color: var(--cyan); font: 11px var(--mono); }
 #transpose-reset:disabled { opacity: 1; }
 .hands {
   display: inline-flex;
